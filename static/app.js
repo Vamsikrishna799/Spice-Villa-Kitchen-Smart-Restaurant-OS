@@ -36,6 +36,47 @@ function statusBadge(st) {
     cancelled:"bad",pending:"warn",done:"grey",booked:"ok",seated:"ok","no-show":"bad",free:"ok",occupied:"warn"};
   return `<span class="badge ${map[st] || "grey"}">${esc(st)}</span>`;
 }
+
+/* ---------- inline SVG icons (stroke style) ---------- */
+const ICON_PATHS = {
+  home:'<path d="M3 10.5 12 3l9 7.5"/><path d="M5 9.5V21h14V9.5"/><path d="M9.5 21v-6h5v6"/>',
+  orders:'<path d="M6 3h12v18l-2-1.4L14 21l-2-1.4L10 21l-2-1.4L6 21z"/><path d="M9 8h6M9 12h6"/>',
+  plus:'<path d="M12 5v14M5 12h14"/>',
+  kitchen:'<path d="M6 13.5A4.5 4.5 0 1 1 8 5.2a5 5 0 0 1 8 0A4.5 4.5 0 1 1 18 13.5V17H6z"/><path d="M6 20h12"/>',
+  tables:'<rect x="4" y="4" width="16" height="16" rx="3"/><path d="M4 10h16M10 10v10"/>',
+  menu:'<path d="M5 3v8M3 3v4a2 2 0 0 0 4 0V3M5 11v10"/><path d="M19 3c-2 0-3 3-3 6 0 2 1 3 3 3v9"/>',
+  calendar:'<rect x="3" y="5" width="18" height="16" rx="2"/><path d="M3 10h18M8 3v4M16 3v4"/>',
+  staff:'<circle cx="9" cy="8" r="3.5"/><path d="M3 20c0-3.3 2.7-5.5 6-5.5s6 2.2 6 5.5"/><path d="M16 5.2a3.5 3.5 0 0 1 0 6.3M18.5 14.9c1.7.8 2.8 2.5 2.8 5.1"/>',
+  clock:'<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3.5 2"/>',
+  chart:'<path d="M4 20V10M10 20V4M16 20v-8M22 20H2"/>',
+  card:'<rect x="2.5" y="5" width="19" height="14" rx="2.5"/><path d="M2.5 10h19M6 15h4"/>',
+  settings:'<circle cx="12" cy="12" r="3.2"/><path d="M19 12a7 7 0 0 0-.1-1.2l2-1.6-2-3.4-2.4 1a7 7 0 0 0-2-1.2L14 3h-4l-.5 2.6a7 7 0 0 0-2 1.2l-2.4-1-2 3.4 2 1.6A7 7 0 0 0 5 12c0 .4 0 .8.1 1.2l-2 1.6 2 3.4 2.4-1a7 7 0 0 0 2 1.2L10 21h4l.5-2.6a7 7 0 0 0 2-1.2l2.4 1 2-3.4-2-1.6c.1-.4.1-.8.1-1.2z"/>',
+  bell:'<path d="M6 16v-5a6 6 0 1 1 12 0v5l1.5 3h-15z"/><path d="M10 21a2.2 2.2 0 0 0 4 0"/>',
+  lock:'<rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/>',
+  key:'<circle cx="8" cy="15" r="4.5"/><path d="M11.2 11.8 20 3M16.5 6.5l3 3M13.8 9.2l2.2 2.2"/>',
+  wallet:'<path d="M3 7a2 2 0 0 1 2-2h13a1 1 0 0 1 1 1v2"/><path d="M3 7v11a2 2 0 0 0 2 2h15a1 1 0 0 0 1-1v-8a1 1 0 0 0-1-1H5a2 2 0 0 1-2-3z"/><circle cx="16.5" cy="15" r="1.2"/>',
+  flame:'<path d="M12 3c1 3-2.5 4.5-2.5 7a2.6 2.6 0 0 0 5.2 0c0-1-.5-1.8-1-2.6 2.3 1.2 3.8 3.4 3.8 6A5.5 5.5 0 0 1 6.5 13C6.5 8.5 11 6.5 12 3z"/>',
+  check:'<path d="m4.5 12.5 5 5L19.5 7"/>',
+  qr:'<rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><path d="M14 14h3v3h-3zM21 14v.01M14 21v.01M18 18h3v3h-3z"/>',
+  printer:'<path d="M7 8V3h10v5"/><rect x="3" y="8" width="18" height="8" rx="2"/><path d="M7 13h10v8H7z"/>',
+  download:'<path d="M12 3v12M6.5 10 12 15.5 17.5 10M4 21h16"/>',
+  refresh:'<path d="M20 12a8 8 0 1 1-2.3-5.6M20 3v4h-4"/>',
+  pin:'<path d="M12 21s-7-5.6-7-11a7 7 0 1 1 14 0c0 5.4-7 11-7 11z"/><circle cx="12" cy="10" r="2.6"/>',
+  phone:'<path d="M5 4h4l1.5 4.5L8 10a12 12 0 0 0 6 6l1.5-2.5L20 15v4a2 2 0 0 1-2.2 2A17 17 0 0 1 3 6.2 2 2 0 0 1 5 4z"/>',
+  moon:'<path d="M20 14.5A8.5 8.5 0 1 1 9.5 4a7 7 0 0 0 10.5 10.5z"/>',
+  crown:'<path d="m3 18 1.5-9L10 13l2-7 2 7 5.5-4L21 18z"/><path d="M4 21h16"/>',
+  store:'<path d="M4 10v10h16V10M3 6l1.2-3h15.6L21 6c0 2-1.6 3.5-3.5 3.5S14 8 12 8s-3.5 1.5-5.5 1.5S3 8 3 6z"/><path d="M9.5 20v-5h5v5"/>',
+  box:'<path d="m12 3 8.5 4.5v9L12 21l-8.5-4.5v-9z"/><path d="M3.5 7.5 12 12l8.5-4.5M12 12v9"/>',
+  cash:'<rect x="2.5" y="6" width="19" height="12" rx="2"/><circle cx="12" cy="12" r="3"/><path d="M6 9.5h.01M18 14.5h.01"/>',
+  alert:'<path d="M12 3 22 20H2z"/><path d="M12 10v4.5M12 17.5h.01"/>',
+  shield:'<path d="M12 3l7.5 3v6c0 4.6-3.2 7.6-7.5 9-4.3-1.4-7.5-4.4-7.5-9V6z"/><path d="m9 12 2.2 2.2L15.5 10"/>',
+  display:'<rect x="3" y="4" width="18" height="12" rx="2"/><path d="M9 20h6M12 16v4"/>',
+  scooter:'<circle cx="5.5" cy="17.5" r="3"/><circle cx="18.5" cy="17.5" r="3"/><path d="M5.5 17.5 9 10h5l2 4.5h2.5M14 10l1.8-4H19"/>'
+};
+function icon(name, cls) {
+  return `<svg class="${cls || ""}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICON_PATHS[name] || ""}</svg>`;
+}
+
 function initials(name) { return name.split(" ").map(w => w[0]).slice(0, 2).join("").toUpperCase(); }
 
 /* ================= routing ================= */
@@ -56,9 +97,10 @@ window.addEventListener("popstate", route);
 function landing(prefillCode = "") {
   $("#app").innerHTML = `
   <div class="auth-wrap"><div class="auth-card">
-    <div class="logo-badge" style="margin:0 auto .8rem">SV</div>
+    <div class="logo-badge" style="margin:0 auto .9rem">SV</div>
     <h1>Spice Villa's Kitchen</h1>
-    <p class="muted">Smart Restaurant OS</p>
+    <hr class="brand-rule"><p class="tagline">Smart Restaurant OS</p>
+    <div style="height:.7rem"></div>
     <div id="land-err"></div>
     <label style="text-align:left;display:block">Restaurant code</label>
     <input id="rest-code" placeholder="e.g. SPICE" value="${esc(prefillCode)}" autocapitalize="characters">
@@ -66,7 +108,7 @@ function landing(prefillCode = "") {
     <input id="rest-pass" type="password" placeholder="Passcode">
     <button class="btn block" id="open-btn" onclick="openRestaurant()">Open Restaurant</button>
     <button class="btn secondary block" id="install-btn" style="display:none;margin-top:.7rem"
-      onclick="installApp()">📲 Install App</button>
+      onclick="installApp()">Install App</button>
     <p class="small muted" style="margin-top:1.1rem">
       Customer? Use your restaurant's order link.<br>
       <a href="/owner" onclick="event.preventDefault();history.pushState({},'', '/owner');route()">Owner sign in</a>
@@ -92,11 +134,11 @@ async function openRestaurant() {
 function staffSelect(code, restaurant, staff) {
   $("#app").innerHTML = `
   <div class="auth-wrap"><div class="auth-card" style="max-width:560px">
-    <div class="logo-badge small" style="margin:0 auto .6rem">SV</div>
-    <h1>${esc(restaurant.name)}</h1>
+    <div class="logo-badge small" style="margin:0 auto .7rem">SV</div>
+    <h1>${esc(restaurant.name)}</h1><hr class="brand-rule">
     <p class="muted">${esc(restaurant.location || "Select your profile to sign in")}</p>
     <div class="staff-grid">
-      ${staff.map(s => `<div class="staff-tile" onclick='pinPad(${JSON.stringify(code)},${JSON.stringify(restaurant)},${JSON.stringify(s)})'>
+      ${staff.map(s => `<div class="staff-tile" role="button" tabindex="0" onclick="pinPadById(${s.id})">
         <div class="avatar">${initials(s.name)}</div><b>${esc(s.name)}</b>
         <div class="small muted">${esc(s.role)} · ${esc(s.shift)} shift</div></div>`).join("")}
     </div>
@@ -104,22 +146,27 @@ function staffSelect(code, restaurant, staff) {
   </div></div>`;
 }
 let pinBuf = "";
+function pinPadById(id) {
+  const ctx = window._lastStaff; if (!ctx) return;
+  const staff = ctx.staff.find(x => x.id === id); if (!staff) return;
+  pinPad(ctx.code, ctx.restaurant, staff);
+}
 function pinPad(code, restaurant, staff) {
   pinBuf = "";
   $("#app").innerHTML = `
   <div class="auth-wrap"><div class="auth-card">
-    <div class="staff-tile" style="cursor:default;border:0">
-      <div class="avatar">${initials(staff.name)}</div><b>${esc(staff.name)}</b>
+    <div style="text-align:center">
+      <div class="avatar lg">${initials(staff.name)}</div><b>${esc(staff.name)}</b>
       <div class="small muted">${esc(staff.role)} · ${esc(staff.shift)} shift</div></div>
     <div id="pin-err"></div>
     <div class="pin-dots" id="pin-dots">${"<span></span>".repeat(4)}</div>
     <div class="pin-pad">
       ${[1,2,3,4,5,6,7,8,9].map(n => `<button onclick="pinKey('${n}')">${n}</button>`).join("")}
-      <button onclick="openRestaurantBack('${esc(code)}')">←</button>
+      <button class="util" onclick="openRestaurantBack('${esc(code)}')">←</button>
       <button onclick="pinKey('0')">0</button>
-      <button onclick="pinKey('back')">⌫</button>
+      <button class="util" onclick="pinKey('back')">⌫</button>
     </div>
-    <p class="small muted">4-digit PIN · 5 wrong tries locks for 15 minutes</p>
+    <p class="small muted" style="margin-top:1.1rem">Enter your 4-digit PIN<br>5 wrong tries locks for 15 minutes</p>
   </div></div>`;
   window._pinCtx = {code, restaurant, staff};
 }
@@ -175,18 +222,18 @@ async function logout() {
 
 /* ================= app shell ================= */
 const NAV = [
-  ["dashboard", "🏠", "Home", ["Admin","Manager","Cashier","Waiter","Kitchen"]],
-  ["orders", "🧾", "Orders", ["Admin","Manager","Cashier","Waiter"]],
-  ["neworder", "➕", "New Order", ["Admin","Manager","Cashier","Waiter"]],
-  ["kitchen", "👨‍🍳", "Kitchen", ["Admin","Manager","Kitchen"]],
-  ["tables", "🪑", "Tables", ["Admin","Manager","Cashier","Waiter"]],
-  ["menu", "🍽️", "Menu", ["Admin","Manager","Cashier","Waiter","Kitchen"]],
-  ["reservations", "📅", "Bookings", ["Admin","Manager","Cashier"]],
-  ["staff", "👥", "Staff", ["Admin","Manager"]],
-  ["attendance", "🕐", "Attendance", ["Admin","Manager","Cashier","Waiter","Kitchen"]],
-  ["reports", "📊", "Reports", ["Admin","Cashier"]],
-  ["payments", "💳", "Payments", ["Admin","Cashier"]],
-  ["settings", "⚙️", "Settings", ["Admin"]],
+  ["dashboard", "home", "Home", ["Admin","Manager","Cashier","Waiter","Kitchen"]],
+  ["orders", "orders", "Orders", ["Admin","Manager","Cashier","Waiter"]],
+  ["neworder", "plus", "New Order", ["Admin","Manager","Cashier","Waiter"]],
+  ["kitchen", "kitchen", "Kitchen", ["Admin","Manager","Kitchen"]],
+  ["tables", "tables", "Tables", ["Admin","Manager","Cashier","Waiter"]],
+  ["menu", "menu", "Menu", ["Admin","Manager","Cashier","Waiter","Kitchen"]],
+  ["reservations", "calendar", "Bookings", ["Admin","Manager","Cashier"]],
+  ["staff", "staff", "Staff", ["Admin","Manager"]],
+  ["attendance", "clock", "Attendance", ["Admin","Manager","Cashier","Waiter","Kitchen"]],
+  ["reports", "chart", "Reports", ["Admin","Cashier"]],
+  ["payments", "card", "Payments", ["Admin","Cashier"]],
+  ["settings", "settings", "Settings", ["Admin"]],
 ];
 let currentScreen = "dashboard";
 function appShell(screen) {
@@ -197,22 +244,24 @@ function appShell(screen) {
     <aside class="sidebar">
       <div class="brand"><div class="logo-badge small">SV</div>
         <div><b>${esc(S.restaurant.name)}</b><span class="small">${esc(S.staff.name)} · ${esc(role)}</span></div></div>
-      ${nav.map(n => `<button class="nav-item ${n[0] === screen ? "active" : ""}" onclick="appShell('${n[0]}')">${n[1]} ${n[2]}</button>`).join("")}
-      <button class="nav-item" onclick="changePinModal()">🔑 Change PIN</button>
-      <button class="nav-item" onclick="logout()">🔒 Lock / Sign out</button>
+      <div class="nav-label">Restaurant</div>
+      ${nav.map(n => `<button class="nav-item ${n[0] === screen ? "active" : ""}" onclick="appShell('${n[0]}')">${icon(n[1])} ${n[2]}</button>`).join("")}
+      <div class="nav-label">Account</div>
+      <button class="nav-item" onclick="changePinModal()">${icon("key")} Change PIN</button>
+      <button class="nav-item" onclick="logout()">${icon("lock")} Lock / Sign out</button>
     </aside>
     <main class="main">
-      <div class="topbar"><div><b>${esc(S.restaurant.name)}</b>
-        <span class="muted small"> · ${esc(S.staff.name)} (${esc(role)})</span></div>
+      <div class="topbar"><div class="who"><div class="avatar">${initials(S.staff.name)}</div>
+        <div><b>${esc(S.staff.name)}</b><div class="muted small">${esc(role)} · ${esc(S.restaurant.name)}</div></div></div>
         <div class="row">
-          <button class="btn ghost small" onclick="showNotifications()">🔔</button>
-          <button class="btn ghost small" onclick="logout()">🔒 Lock</button>
+          <button class="icon-btn" title="Notifications" onclick="showNotifications()">${icon("bell")}</button>
+          <button class="btn ghost small" onclick="logout()">${icon("lock")} Lock</button>
         </div></div>
       <div id="screen"></div>
     </main>
     <nav class="bottom-nav">
       ${nav.map(n => `<button class="${n[0] === screen ? "active" : ""}" onclick="appShell('${n[0]}')">
-        <span class="ic">${n[1]}</span>${n[2]}</button>`).join("")}
+        <span class="ic">${icon(n[1])}</span>${n[2]}</button>`).join("")}
     </nav>
   </div>`;
   const el = $("#screen"); loading(el);
@@ -223,14 +272,14 @@ function appShell(screen) {
     .catch(e => { el.innerHTML = errBox(e); });
 }
 async function showNotifications() {
-  modal(`<h2>🔔 Notifications</h2><div id="notif-list"><div class="skeleton">Loading…</div></div>
+  modal(`<h2> Notifications</h2><div id="notif-list"><div class="skeleton">Loading…</div></div>
     <button class="btn ghost" onclick="closeModal()">Close</button>`);
   try {
     const list = await GET("/api/notifications");
     $("#notif-list").innerHTML = list.length
       ? list.map(n => `<div class="menu-item"><span>${esc(n.message)}</span>
           <span class="small muted">${esc(n.created.slice(11, 16))}</span></div>`).join("")
-      : `<div class="empty"><span class="big">🔔</span>No notifications yet</div>`;
+      : `<div class="empty"><span class="big">${icon("flame")}</span>No notifications yet</div>`;
   } catch (e) { $("#notif-list").innerHTML = errBox(e); }
 }
 
@@ -239,13 +288,15 @@ async function scrDashboard(el) {
   const d = await GET("/api/dashboard");
   const cards = [];
   if (d.today_amount !== undefined)
-    cards.push(["💰 Today's amount", inr(d.today_amount), `${d.today_orders} orders today`]);
-  cards.push(["🧾 Active orders", d.active_orders, "not yet paid"]);
-  cards.push(["👨‍🍳 Kitchen pending", d.kitchen_pending, "tickets"]);
-  cards.push(["🪑 Tables free", d.tables_free, "ready for guests"]);
-  cards.push(["📅 Bookings today", d.today_reservations, "reservations"]);
-  if (d.my_orders !== undefined) cards.push(["🙋 My orders", d.my_orders, `${d.unread} new notifications`]);
-  el.innerHTML = `<h1>Namaste, ${esc(d.name)} 🙏</h1>
+    cards.push(["wallet", "Today's amount", inr(d.today_amount), `${d.today_orders} orders today`]);
+  cards.push(["orders", "Active orders", d.active_orders, "not yet paid"]);
+  cards.push(["kitchen", "Kitchen pending", d.kitchen_pending, "tickets"]);
+  cards.push(["tables", "Tables free", d.tables_free, "ready for guests"]);
+  cards.push(["calendar", "Bookings today", d.today_reservations, "reservations"]);
+  if (d.my_orders !== undefined) cards.push(["staff", "My orders", d.my_orders, `${d.unread} new notifications`]);
+  el.innerHTML = `<div class="hero"><p class="tagline" style="margin:0 0 .3rem">${esc(S.restaurant.name)}</p>
+    <h1>Namaste, ${esc(d.name)}</h1>
+    <div class="sub">${esc(S.staff.role)} · ${new Date().toLocaleDateString("en-IN", {weekday:"long", day:"numeric", month:"long"})}</div></div>
     <div class="card spread"><div><b>Online orders</b>
       <div class="small muted">${d.online_on ? "Customers can order online" : "Online ordering is closed"}</div></div>
       ${S.staff.role === "Admin"
@@ -253,14 +304,14 @@ async function scrDashboard(el) {
              onchange="toggleOnline(this.checked)"><span class="track"></span></label>`
         : statusBadge(d.online_on ? "ready" : "cancelled").replace(/ready|cancelled/, d.online_on ? "ON" : "OFF")}
     </div>
-    <div class="grid c2">${cards.map(c => `<div class="card stat"><div class="muted small">${c[0]}</div>
-      <div class="num">${c[1]}</div><div class="small muted">${c[2]}</div></div>`).join("")}</div>
+    <div class="grid c2">${cards.map(c => `<div class="card stat"><div class="stat-ic">${icon(c[0])}</div>
+      <div class="lbl">${c[1]}</div><div class="num">${c[2]}</div><div class="small muted">${c[3]}</div></div>`).join("")}</div>
     <div class="row">
       ${["Admin","Manager","Cashier","Waiter"].includes(S.staff.role)
-        ? `<button class="btn" onclick="appShell('neworder')">➕ New Order</button>
-           <button class="btn secondary" onclick="appShell('orders')">🧾 View Orders</button>` : ""}
+        ? `<button class="btn" onclick="appShell('neworder')">${icon("plus")} New Order</button>
+           <button class="btn secondary" onclick="appShell('orders')">${icon("orders")} View Orders</button>` : ""}
       ${["Admin","Manager","Kitchen"].includes(S.staff.role)
-        ? `<button class="btn secondary" onclick="appShell('kitchen')">👨‍🍳 Kitchen</button>` : ""}
+        ? `<button class="btn secondary" onclick="appShell('kitchen')">${icon("kitchen")} Kitchen</button>` : ""}
     </div>
     <p class="small muted" style="margin-top:1.2rem">Customer links —
       Order: <a href="/order/${S.code}" target="_blank">/order/${S.code}</a> ·
@@ -278,13 +329,13 @@ async function scrOrders(el) {
   const orders = await GET("/api/orders" + (orderFilter ? `?status=${orderFilter}` : ""));
   const filters = ["", "new", "preparing", "ready", "served", "billed", "paid"];
   el.innerHTML = `<div class="spread"><h1>${S.staff.role === "Waiter" ? "My Orders" : "Orders"}</h1>
-    <button class="btn small" onclick="appShell('neworder')">➕ New</button></div>
-    <div class="row" style="margin-bottom:1rem">${filters.map(f =>
-      `<button class="btn small ${orderFilter === f ? "" : "ghost"}"
+    <button class="btn small" onclick="appShell('neworder')">${icon("plus")} New</button></div>
+    <div class="chips">${filters.map(f =>
+      `<button class="chip ${orderFilter === f ? "active" : ""}"
         onclick="orderFilter='${f}';appShell('orders')">${f || "All"}</button>`).join("")}</div>
     ${orders.length ? orders.map(o => `
-      <div class="card" onclick="orderDetail(${o.id})" style="cursor:pointer">
-        <div class="spread"><b>${esc(o.code)}</b>${statusBadge(o.status)}</div>
+      <div class="card clickable" onclick="orderDetail(${o.id})">
+        <div class="spread"><span class="order-code">${esc(o.code)}</span>${statusBadge(o.status)}</div>
         <div class="small muted">Token ${o.token} · ${esc(o.type)}${o.table_name ? " · Table " + esc(o.table_name) : ""}
           ${o.customer_name ? " · " + esc(o.customer_name) : ""}${o.waiter_name ? " · " + esc(o.waiter_name) : ""}
           · ${esc(o.created.slice(11, 16))}</div>
@@ -293,8 +344,8 @@ async function scrOrders(el) {
           <span>Total <b>${inr(o.total)}</b></span>
           <span class="${o.balance > 0 ? "" : "muted"}">Balance <b>${inr(o.balance)}</b></span></div>` : ""}
       </div>`).join("")
-    : `<div class="empty"><span class="big">🧾</span>No orders here yet.<br>
-       <button class="btn" style="margin-top:1rem" onclick="appShell('neworder')">➕ Create order</button></div>`}`;
+    : `<div class="empty"><span class="big">${icon("orders")}</span>No orders here yet.<br>
+       <button class="btn" style="margin-top:1rem" onclick="appShell('neworder')">${icon("plus")} Create order</button></div>`}`;
 }
 
 /* ---- new order / item picker ---- */
@@ -305,11 +356,13 @@ function cartItems() {
 }
 function menuPickerHTML(showPrices = true) {
   const cats = [...new Set(menuCache.map(m => m.category))];
-  return cats.map(cat => `<div class="cat-title"><b>${esc(cat)}</b></div>` +
+  const chips = `<div class="chips">${cats.map(cat =>
+    `<button class="chip" onclick="document.getElementById('cat-${esc(cat).replace(/[^a-z0-9]/gi,"")}')?.scrollIntoView({behavior:'smooth'})">${esc(cat)}</button>`).join("")}</div>`;
+  return chips + cats.map(cat => `<div class="cat-title" id="cat-${esc(cat).replace(/[^a-z0-9]/gi,"")}">${esc(cat)}</div>` +
     menuCache.filter(m => m.category === cat).map(m => `
     <div class="menu-item"><div>
       <span class="veg-dot ${m.veg ? "" : "nonveg"}"></span><b>${esc(m.name)}</b>
-      ${showPrices && m.price !== undefined ? `<div class="small muted">${inr(m.price)}</div>` : ""}
+      ${showPrices && m.price !== undefined ? `<div class="small price">${inr(m.price)}</div>` : ""}
       ${!m.available ? '<span class="badge bad">Unavailable</span>' : ""}
     </div>
     <div class="qty-ctl">
@@ -352,7 +405,7 @@ async function scrNewOrder(el) {
     <label>Phone (optional)</label><input id="no-phone" inputmode="tel" placeholder="Phone">
     </div>
     <div class="card"><h2>Menu</h2>${menuPickerHTML()}</div>
-    <div class="card spread" style="position:sticky;bottom:84px">
+    <div class="card spread cart-bar">
       <b id="cart-total">Cart is empty</b>
       <button class="btn" id="no-submit" onclick="submitOrder()">Send to Kitchen ➜</button>
     </div>`;
@@ -397,32 +450,32 @@ async function orderDetail(oid) {
         <div class="menu-item"><span class="muted">Paid</span><span>${inr(o.paid)}</span></div>
         <div class="menu-item"><b>Balance due</b><b style="color:${o.balance > 0 ? "var(--bad)" : "var(--ok)"}">${inr(o.balance)}</b></div>` : ""}
     </div>
-    ${o.payments && o.payments.length ? `<div class="card"><h2>💳 Payments received</h2>
+    ${o.payments && o.payments.length ? `<div class="card"><h2>Payments received</h2>
       ${o.payments.map(p => `<div class="menu-item"><span><b>${inr(p.amount)}</b>
         · ${esc(p.method.toUpperCase())} · by ${esc(p.by_staff || "—")}</span>
         <span class="small muted">${esc(p.created.replace("T", " "))}</span></div>`).join("")}
     </div>` : ""}
     <div class="row">
       ${o.status !== "paid" && o.status !== "cancelled" ? `
-        <button class="btn secondary" onclick="addItemsModal(${o.id})">➕ Add items</button>
-        <button class="btn secondary" onclick="setOrderStatus(${o.id},'served')">🍽️ Served</button>
+        <button class="btn secondary" onclick="addItemsModal(${o.id})">Add items</button>
+        <button class="btn secondary" onclick="setOrderStatus(${o.id},'served')">Served</button>
         ${["Admin","Manager","Cashier"].includes(role)
-          ? `<button class="btn secondary" onclick="assignModal(${o.id})">🙋 Assign waiter</button>` : ""}
+          ? `<button class="btn secondary" onclick="assignModal(${o.id})">Assign waiter</button>` : ""}
         ${["Admin","Manager"].includes(role)
           ? `<button class="btn danger" onclick="if(confirm('Cancel this order?'))setOrderStatus(${o.id},'cancelled')">Cancel order</button>` : ""}
       ` : ""}
     </div>
     ${canBill && o.status !== "paid" && o.status !== "cancelled" ? `
-    <div class="card" style="margin-top:1rem"><h2>💳 Billing & Payment</h2>
+    <div class="card bill-panel" style="margin-top:1rem"><h2>Billing & Payment</h2>
       <div class="row">
         <div style="flex:1;min-width:150px"><label>Discount %</label>
           <input id="bill-discount" type="number" min="0" max="100" value="${o.discount_percent}"></div>
         <button class="btn secondary" style="margin-top:1.2rem" onclick="applyDiscount(${o.id})">Apply discount</button>
       </div>
       <div class="row">
-        <button class="btn" onclick="sendToDisplay(${o.id})">📺 Send QR to customer display</button>
-        <button class="btn secondary" onclick="showQrModal(${o.id})">📱 Show QR here</button>
-        <button class="btn ghost" onclick="printBill(${o.id})">🖨️ Print bill</button>
+        <button class="btn" onclick="sendToDisplay(${o.id})">Send QR to customer display</button>
+        <button class="btn secondary" onclick="showQrModal(${o.id})">Show QR here</button>
+        <button class="btn ghost" onclick="printBill(${o.id})">Print bill</button>
       </div>
       <div id="bill-msg"></div>
       <h3>Record payment</h3>
@@ -446,7 +499,7 @@ async function setOrderStatus(oid, status) {
 }
 async function addItemsModal(oid) {
   cart = {}; menuCache = await GET("/api/menu");
-  modal(`<h2>➕ Add items</h2><p class="muted small">Add-on items go to kitchen as a new ticket.
+  modal(`<h2>Add items</h2><p class="muted small">Add-on items go to kitchen as a new ticket.
     Bill stays one consolidated bill.</p>
     <div style="max-height:46dvh;overflow:auto">${menuPickerHTML()}</div>
     <div class="spread" style="margin-top:1rem"><b id="cart-total">Cart is empty</b>
@@ -463,7 +516,7 @@ async function submitAddItems(oid) {
 }
 async function assignModal(oid) {
   const waiters = await GET("/api/waiters");
-  modal(`<h2>🙋 Assign waiter</h2>
+  modal(`<h2>Assign waiter</h2>
     ${waiters.length ? waiters.map(w => `<button class="btn secondary block" style="margin-bottom:.6rem"
       onclick="doAssign(${oid},${w.id})">${esc(w.name)} (${esc(w.shift)} shift)</button>`).join("")
     : `<div class="empty">No waiters yet. Add staff first.</div>`}
@@ -483,7 +536,7 @@ async function applyDiscount(oid) {
 async function sendToDisplay(oid) {
   try {
     const d = await POST(`/api/orders/${oid}/display`, {});
-    $("#bill-msg").innerHTML = `<div class="ok-box">📺 QR for ${inr(d.amount)} is now on the customer display
+    $("#bill-msg").innerHTML = `<div class="ok-box">QR for ${inr(d.amount)} is now on the customer display
       (<a href="/display/${S.code}" target="_blank">/display/${S.code}</a>). It clears after payment.</div>`;
   } catch (e) { $("#bill-msg").innerHTML = errBox(e); }
 }
@@ -524,28 +577,28 @@ async function printBill(oid) {
     <div class="line"><b>Total</b><b>${inr(o.total)}</b></div>
     <div class="line"><span>Paid</span><span>${inr(o.paid)}</span></div>
     <div class="line"><b>Balance</b><b>${inr(o.balance)}</b></div>
-    ${qr}<p class="center small muted">Thank you! Visit again 🙏</p></div>`;
+    ${qr}<p class="center small muted">Thank you! Visit again </p></div>`;
   setTimeout(() => window.print(), 350);
 }
 
 /* ---- kitchen ---- */
 async function scrKitchen(el) {
   const tickets = await GET("/api/kitchen");
-  el.innerHTML = `<div class="spread"><h1>👨‍🍳 Kitchen</h1>
-    <button class="btn ghost small" onclick="appShell('kitchen')">↻ Refresh</button></div>
+  el.innerHTML = `<div class="spread"><h1>Kitchen</h1>
+    <button class="btn ghost small" onclick="appShell('kitchen')">${icon("refresh")} Refresh</button></div>
     ${tickets.length ? `<div class="grid c3">${tickets.map(t => `
-      <div class="card ticket ${t.status === "ready" ? "ready" : ""}">
-        <div class="spread"><b>Token ${t.token}</b>${statusBadge(t.status)}</div>
+      <div class="card ticket ${t.status}">
+        <div class="spread"><span class="token">Token ${t.token}</span>${statusBadge(t.status)}</div>
         <div class="small muted">${esc(t.order_code)} · ${esc(t.type)}${t.table_name ? " · Table " + esc(t.table_name) : ""}
           · ${esc(t.created.slice(11, 16))}</div>
-        <ul>${t.items.map(i => `<li><b>${i.qty}×</b> ${esc(i.name)}
-          ${i.note ? `<span class="muted">(${esc(i.note)})</span>` : ""}</li>`).join("")}</ul>
+        <ul>${t.items.map(i => `<li><span class="q">${i.qty}×</span><span>${esc(i.name)}
+          ${i.note ? ` <span class="muted">(${esc(i.note)})</span>` : ""}</span></li>`).join("")}</ul>
         <div class="row">
           ${t.status === "pending" ? `<button class="btn small" onclick="ticketStatus(${t.id},'preparing')">▶ Start</button>` : ""}
           ${t.status === "preparing" ? `<button class="btn small ok" onclick="ticketStatus(${t.id},'ready')">✓ Ready</button>` : ""}
           ${t.status === "ready" ? `<button class="btn small secondary" onclick="ticketStatus(${t.id},'done')">Served / Done</button>` : ""}
         </div></div>`).join("")}</div>`
-    : `<div class="empty"><span class="big">👨‍🍳</span>No kitchen tickets. All caught up!</div>`}`;
+    : `<div class="empty"><span class="big">${icon("kitchen")}</span>No kitchen tickets. All caught up!</div>`}`;
   pollTimer = setInterval(() => { if (currentScreen === "kitchen") scrKitchen(el).catch(() => {}); }, 15000);
 }
 async function ticketStatus(tid, status) {
@@ -557,10 +610,11 @@ async function ticketStatus(tid, status) {
 /* ---- tables ---- */
 async function scrTables(el) {
   const tables = await GET("/api/tables");
-  el.innerHTML = `<h1>🪑 Tables</h1><div class="grid c2">
+  el.innerHTML = `<h1>Tables</h1><div class="grid c2">
     ${tables.map(t => `<div class="card table-tile ${t.status}"
       onclick="${t.order ? `orderDetail(${t.order.id})` : `appShell('neworder')`}">
-      <div class="tname">${esc(t.name)}</div>
+      <div class="tshape">${esc(t.name)}</div>
+      <div class="tname">Table ${esc(t.name)}</div>
       <div class="small muted">${t.seats} seats</div>
       ${statusBadge(t.status)}
       ${t.order ? `<div class="small" style="margin-top:.4rem">${esc(t.order.code)} · ${esc(t.order.status)}</div>` : ""}
@@ -571,9 +625,10 @@ async function scrTables(el) {
 async function scrMenu(el) {
   const menu = await GET("/api/menu");
   const canEdit = ["Admin", "Manager"].includes(S.staff.role);
+  menuEditCache = menu;
   const cats = [...new Set(menu.map(m => m.category))];
-  el.innerHTML = `<div class="spread"><h1>🍽️ Menu</h1>
-    ${canEdit ? `<button class="btn small" onclick="menuItemModal()">➕ Add item</button>` : ""}</div>
+  el.innerHTML = `<div class="spread"><h1>Menu</h1>
+    ${canEdit ? `<button class="btn small" onclick="menuItemModal()">Add item</button>` : ""}</div>
     ${cats.map(cat => `<div class="card"><h2>${esc(cat)}</h2>
       ${menu.filter(m => m.category === cat).map(m => `
       <div class="menu-item"><div>
@@ -581,11 +636,13 @@ async function scrMenu(el) {
         <div class="small muted">${m.price !== undefined ? inr(m.price) + " · " : ""}Stock ${m.stock}
           ${m.available ? "" : ' · <span class="badge bad">Unavailable</span>'}</div></div>
         ${canEdit ? `<div class="row">
-          <button class="btn ghost small" onclick='menuItemModal(${JSON.stringify(m)})'>Edit</button>
+          <button class="btn ghost small" onclick="menuItemModalById(${m.id})">Edit</button>
           ${S.staff.role === "Admin" ? `<button class="btn ghost small" onclick="deleteMenuItem(${m.id})">Delete</button>` : ""}
         </div>` : ""}
       </div>`).join("")}</div>`).join("")}`;
 }
+let menuEditCache = [];
+function menuItemModalById(id) { menuItemModal(menuEditCache.find(x => x.id === id) || null); }
 function menuItemModal(m = null) {
   modal(`<h2>${m ? "Edit" : "Add"} menu item</h2><div id="mi-err"></div>
     <label>Name</label><input id="mi-name" value="${m ? esc(m.name) : ""}">
@@ -622,7 +679,7 @@ async function deleteMenuItem(id) {
 /* ---- reservations (staff) ---- */
 async function scrReservations(el) {
   const list = await GET("/api/reservations");
-  el.innerHTML = `<h1>📅 Table Bookings</h1>
+  el.innerHTML = `<h1>Table Bookings</h1>
     <p class="muted">Customers book at <a href="/book/${S.code}" target="_blank">/book/${S.code}</a></p>
     ${list.length ? list.map(r => `<div class="card">
       <div class="spread"><b>${esc(r.name)}</b>${statusBadge(r.status)}</div>
@@ -633,7 +690,7 @@ async function scrReservations(el) {
         <button class="btn small ghost" onclick="resStatus(${r.id},'no-show')">No-show</button>
         <button class="btn small danger" onclick="resStatus(${r.id},'cancelled')">Cancel</button></div>` : ""}
     </div>`).join("")
-    : `<div class="empty"><span class="big">📅</span>No bookings yet</div>`}`;
+    : `<div class="empty"><span class="big">${icon("calendar")}</span>No bookings yet</div>`}`;
 }
 async function resStatus(id, status) {
   try { await POST(`/api/reservations/${id}/status`, {status}); toast("Updated ✓"); appShell("reservations"); }
@@ -643,19 +700,22 @@ async function resStatus(id, status) {
 /* ---- staff ---- */
 async function scrStaff(el) {
   const list = await GET("/api/staff");
+  staffEditCache = list;
   const isAdmin = S.staff.role === "Admin";
-  el.innerHTML = `<div class="spread"><h1>👥 Staff</h1>
-    ${isAdmin ? `<button class="btn small" onclick="staffModal()">➕ Add staff</button>` : ""}</div>
+  el.innerHTML = `<div class="spread"><h1>Staff</h1>
+    ${isAdmin ? `<button class="btn small" onclick="staffModal()">Add staff</button>` : ""}</div>
     ${list.map(s => `<div class="card"><div class="spread">
       <div class="row"><div class="staff-tile" style="border:0;padding:0;cursor:default">
         <div class="avatar" style="width:44px;height:44px;margin:0">${initials(s.name)}</div></div>
         <div><b>${esc(s.name)}</b>${s.active ? "" : ' <span class="badge bad">inactive</span>'}
         <div class="small muted">${esc(s.role)} · ${esc(s.shift)} shift</div></div></div>
       ${isAdmin && s.active ? `<div class="row">
-        <button class="btn ghost small" onclick='staffModal(${JSON.stringify(s)})'>Edit / Reset PIN</button>
+        <button class="btn ghost small" onclick="staffModalById(${s.id})">Edit / Reset PIN</button>
         <button class="btn ghost small" onclick="removeStaff(${s.id})">Remove</button></div>` : ""}
     </div></div>`).join("")}`;
 }
+let staffEditCache = [];
+function staffModalById(id) { staffModal(staffEditCache.find(x => x.id === id) || null); }
 function staffModal(s = null) {
   modal(`<h2>${s ? "Edit staff" : "Add staff"}</h2><div id="st-err"></div>
     <label>Name</label><input id="st-name" value="${s ? esc(s.name) : ""}">
@@ -689,17 +749,17 @@ async function removeStaff(id) {
 /* ---- attendance ---- */
 async function scrAttendance(el) {
   const list = await GET("/api/attendance");
-  el.innerHTML = `<h1>🕐 Attendance</h1>
+  el.innerHTML = `<h1>Attendance</h1>
     <div class="card"><div class="row">
       <button class="btn ok" onclick="attend('in')">▶ Check in</button>
-      <button class="btn secondary" onclick="attend('out')">⏹ Check out</button>
+      <button class="btn secondary" onclick="attend('out')">Check out</button>
     </div></div>
     ${list.length ? `<div class="card"><table><tr><th>Name</th><th>Date</th><th>In</th><th>Out</th></tr>
       ${list.map(a => `<tr><td>${esc(a.name)} <span class="small muted">${esc(a.role)}</span></td>
         <td>${esc(a.adate)}</td><td>${a.checkin ? esc(a.checkin.slice(11, 16)) : "-"}</td>
         <td>${a.checkout ? esc(a.checkout.slice(11, 16)) : "-"}</td></tr>`).join("")}
       </table></div>`
-    : `<div class="empty"><span class="big">🕐</span>No attendance yet</div>`}`;
+    : `<div class="empty"><span class="big">${icon("clock")}</span>No attendance yet</div>`}`;
 }
 async function attend(action) {
   try { await POST(`/api/attendance/${action}`, {});
@@ -711,15 +771,15 @@ async function attend(action) {
 async function scrReports(el) {
   const day = new URLSearchParams(location.search).get("day") || new Date().toISOString().slice(0, 10);
   const r = await GET(`/api/reports?day=${day}`);
-  el.innerHTML = `<h1>📊 Day-end Report</h1>
+  el.innerHTML = `<h1>Day-end Report</h1>
     <div class="card"><label>Date</label>
       <input type="date" value="${day}" onchange="history.replaceState({},'','?day='+this.value);appShell('reports')"></div>
     <div class="grid c2">
-      <div class="card stat"><div class="muted small">💰 Collected</div><div class="num">${inr(r.collected)}</div></div>
-      <div class="card stat"><div class="muted small">🧾 Sales (paid orders)</div><div class="num">${inr(r.sales_total)}</div>
+      <div class="card stat"><div class="muted small">Collected</div><div class="num">${inr(r.collected)}</div></div>
+      <div class="card stat"><div class="muted small">Sales (paid orders)</div><div class="num">${inr(r.sales_total)}</div>
         <div class="small muted">${r.paid_orders} of ${r.orders_count} orders paid</div></div>
-      <div class="card stat"><div class="muted small">🧮 GST collected</div><div class="num">${inr(r.gst_total)}</div></div>
-      <div class="card stat"><div class="muted small">📦 Orders by type</div>
+      <div class="card stat"><div class="muted small">GST collected</div><div class="num">${inr(r.gst_total)}</div></div>
+      <div class="card stat"><div class="muted small">Orders by type</div>
         ${r.by_type.map(t => `<div>${esc(t.type)}: <b>${t.n}</b></div>`).join("") || '<div class="muted">None</div>'}</div>
     </div>
     <div class="card"><h2>Payments by method</h2>
@@ -750,7 +810,7 @@ async function scrPayments(el) {
   const presetBtn = (key, label) =>
     `<button class="btn small ${f.preset === key ? "" : "secondary"}"
        onclick="paySetPreset('${key}')">${label}</button>`;
-  el.innerHTML = `<h1>💳 Payment History</h1>
+  el.innerHTML = `<h1>Payment History</h1>
     <div class="card">
       <div class="row">${presetBtn("today", "Today")}${presetBtn("yesterday", "Yesterday")}
         ${presetBtn("week", "Last 7 days")}${presetBtn("month", "Last 30 days")}${presetBtn("custom", "Custom dates")}</div>
@@ -772,17 +832,17 @@ async function scrPayments(el) {
               `<option value="${m}" ${f.method === m ? "selected" : ""}>${m.toUpperCase()}</option>`).join("")}
           </select></div>
         <button class="btn secondary" style="margin-top:1.2rem" onclick="payApplySearch()">Search</button>
-        <button class="btn" style="margin-top:1.2rem" onclick="payExportCsv()">⬇ Export CSV</button>
+        <button class="btn" style="margin-top:1.2rem" onclick="payExportCsv()">Export CSV</button>
       </div>
       <p class="small muted" style="margin:.6rem 0 0">Showing ${esc(d.from)} to ${esc(d.to)} ·
         tap a payment to see the full order & bill. History is kept permanently (30+ days). Customer numbers are masked for privacy.</p>
     </div>
     <div class="grid c2">
-      <div class="card stat"><div class="muted small">💰 Total collected</div>
+      <div class="card stat"><div class="muted small">Total collected</div>
         <div class="num">${inr(s.total)}</div><div class="small muted">${s.count} payment${s.count === 1 ? "" : "s"}</div></div>
-      <div class="card stat"><div class="muted small">💵 Cash</div><div class="num">${inr(s.cash)}</div></div>
-      <div class="card stat"><div class="muted small">📱 UPI</div><div class="num">${inr(s.upi)}</div></div>
-      <div class="card stat"><div class="muted small">💳 Card</div><div class="num">${inr(s.card)}</div>
+      <div class="card stat"><div class="muted small">Cash</div><div class="num">${inr(s.cash)}</div></div>
+      <div class="card stat"><div class="muted small">UPI</div><div class="num">${inr(s.upi)}</div></div>
+      <div class="card stat"><div class="muted small">Card</div><div class="num">${inr(s.card)}</div>
         ${s.other ? `<div class="small muted">Other: ${inr(s.other)}</div>` : ""}</div>
     </div>
     ${d.payments.length ? `<div class="card" style="overflow-x:auto"><table>
@@ -803,7 +863,7 @@ async function scrPayments(el) {
       </table>
       ${d.truncated ? `<p class="small muted">Showing latest 500 payments — narrow the dates or export CSV for the full list.</p>` : ""}
     </div>`
-    : `<div class="empty"><span class="big">💳</span>No payments in this period</div>`}`;
+    : `<div class="empty"><span class="big">${icon("card")}</span>No payments in this period</div>`}`;
 }
 function paySetPreset(preset) {
   if (preset !== "custom") { const [f, t] = payPresetRange(preset);
@@ -838,7 +898,7 @@ async function payExportCsv() {
 async function scrSettings(el) {
   const s = await GET("/api/settings");
   const audit = await GET("/api/audit").catch(() => []);
-  el.innerHTML = `<h1>⚙️ Settings</h1>
+  el.innerHTML = `<h1>Settings</h1>
     <div class="card"><h2>Restaurant</h2><div id="set-err"></div>
       <label>Name</label><input id="set-name" value="${esc(s.name)}">
       <label>Location / address (shown to customers)</label>
@@ -847,7 +907,7 @@ async function scrSettings(el) {
       <label>Your UPI ID (scan & pay money goes directly to YOUR bank account)</label>
       <input id="set-upi" value="${esc(s.upi_id)}" placeholder="yourname@okhdfcbank">
       ${s.upi_id ? `<p class="small muted">✓ Customers pay to <b>${esc(s.name)}</b> · ${esc(s.upi_id)}. The app never holds your money.</p>`
-                 : `<div class="error-box">⚠️ UPI not set — QR payment will not work until you add your UPI ID here.</div>`}
+                 : `<div class="error-box">UPI not set — QR payment will not work until you add your UPI ID here.</div>`}
       <label>GST %</label><input id="set-gst" type="number" step="0.01" value="${s.gst_percent}">
       <div class="spread"><div><b>Online orders</b>
         <div class="small muted">Turn OFF to stop accepting online orders</div></div>
@@ -859,7 +919,7 @@ async function scrSettings(el) {
       <p>Online order: <a href="/order/${S.code}" target="_blank">/order/${S.code}</a><br>
       Book a table: <a href="/book/${S.code}" target="_blank">/book/${S.code}</a><br>
       QR display (counter tablet): <a href="/display/${S.code}" target="_blank">/display/${S.code}</a></p>
-      <button class="btn secondary" onclick="changePinModal()">🔑 Change my PIN</button>
+      <button class="btn secondary" onclick="changePinModal()">Change my PIN</button>
     </div>
     <div class="card"><h2>Recent activity</h2>
       ${audit.length ? audit.slice(0, 30).map(a => `<div class="menu-item">
@@ -880,13 +940,15 @@ async function saveSettings() {
 
 /* ================= public customer pages ================= */
 function publicShell(restaurant, inner) {
-  return `<div class="main" style="max-width:760px">
-    <div class="center" style="padding:1.2rem 0 .4rem">
-      <div class="logo-badge" style="margin:0 auto .6rem">SV</div>
-      <h1 style="color:var(--brand)">${esc(restaurant.name)}</h1>
-      ${restaurant.location ? `<p class="muted">📍 ${esc(restaurant.location)}</p>` : ""}
-      ${restaurant.phone ? `<p class="muted">📞 ${esc(restaurant.phone)}</p>` : ""}
-    </div>${inner}</div>`;
+  return `<div class="main" style="max-width:780px">
+    <div class="public-hero">
+      <div class="logo-badge" style="margin:0 auto">SV</div>
+      <h1>${esc(restaurant.name)}</h1>
+      <hr class="brand-rule"><p class="tagline">Kitchen · Dining · Takeaway</p>
+      <p class="meta">${restaurant.location ? `<span>${esc(restaurant.location)}</span>` : ""}
+      ${restaurant.phone ? `<span>${esc(restaurant.phone)}</span>` : ""}</p>
+    </div>${inner}
+    <p class="center small muted" style="margin-top:1.6rem">${esc(restaurant.name)} — thank you for visiting</p></div>`;
 }
 async function publicOrder(code) {
   const el = $("#app"); loading(el);
@@ -895,14 +957,14 @@ async function publicOrder(code) {
     cart = {}; menuCache = d.menu;
     if (!d.restaurant.online_on) {
       el.innerHTML = publicShell(d.restaurant, `
-        <div class="card center"><div class="empty"><span class="big">🌙</span>
+        <div class="card center"><div class="empty"><span class="big">${icon("flame")}</span>
         <b>Online orders are currently closed.</b><br>
         Please visit us or call ${esc(d.restaurant.phone || "the restaurant")}.</div>
-        <a class="btn secondary" href="/book/${code}">📅 Book a table instead</a></div>`);
+        <a class="btn secondary" href="/book/${code}">Book a table instead</a></div>`);
       return;
     }
     el.innerHTML = publicShell(d.restaurant, `
-      <div class="card"><h2>🛵 Order online</h2><div id="po-err"></div>
+      <div class="card"><h2>Order online</h2><div id="po-err"></div>
         <label>Your name</label><input id="po-name" placeholder="Name">
         <label>Phone</label><input id="po-phone" inputmode="tel" placeholder="10-digit mobile">
         <label>Pickup or delivery?</label>
@@ -913,11 +975,11 @@ async function publicOrder(code) {
         <p class="small muted">Pay at counter / on delivery. Cash or UPI scan.</p>
       </div>
       <div class="card"><h2>Menu</h2>${menuPickerHTML()}</div>
-      <div class="card spread" style="position:sticky;bottom:14px">
+      <div class="card spread cart-bar">
         <b id="cart-total">Cart is empty</b>
         <button class="btn" id="po-submit" onclick="submitPublicOrder('${code}')">Place order ➜</button>
       </div>
-      <p class="center"><a href="/book/${code}">📅 Book a table</a></p>`);
+      <p class="center"><a href="/book/${code}">Book a table</a></p>`);
   } catch (e) {
     el.innerHTML = `<div class="auth-wrap"><div class="auth-card">
       <div class="logo-badge" style="margin:0 auto .8rem">SV</div>${errBox(e)}
@@ -933,8 +995,8 @@ async function submitPublicOrder(code) {
       customer_name: $("#po-name").value, phone: $("#po-phone").value,
       type: $("#po-type").value, address: $("#po-address").value, items}}, "");
     $("#app").innerHTML = `<div class="auth-wrap"><div class="auth-card">
-      <div style="font-size:3rem">🎉</div><h1>Order placed!</h1>
-      <p>Your token number</p><div class="display-amount">#${d.token}</div>
+      <div class="center" style="color:var(--gold)">${icon("check")}</div><h1>Order placed!</h1>
+      <p>Your token number</p><div class="token-big">#${d.token}</div>
       <p class="muted">${esc(d.code)} · Total ${inr(d.total)}<br>${esc(d.message)}</p>
       <a class="btn" href="/order/${code}">Order more</a></div></div>`;
   } catch (e) {
@@ -949,7 +1011,7 @@ async function publicBook(code) {
     const d = await api(`/api/public/${code}`, {}, "");
     const todayStr = new Date().toISOString().slice(0, 10);
     el.innerHTML = publicShell(d.restaurant, `
-      <div class="card"><h2>📅 Book a table</h2><div id="pb-err"></div><div id="pb-ok"></div>
+      <div class="card"><h2>Book a table</h2><div id="pb-err"></div><div id="pb-ok"></div>
         <label>Your name</label><input id="pb-name">
         <label>Phone</label><input id="pb-phone" inputmode="tel">
         <div class="row">
@@ -970,7 +1032,7 @@ async function publicBook(code) {
         <div class="row"><button class="btn secondary" onclick="lookupBooking('${code}')">Find booking</button></div>
         <div id="pb-lookup" style="margin-top:.8rem"></div>
       </div>
-      <p class="center"><a href="/order/${code}">🛵 Order online</a></p>`);
+      <p class="center"><a href="/order/${code}">Order online</a></p>`);
   } catch (e) {
     el.innerHTML = `<div class="auth-wrap"><div class="auth-card">
       <div class="logo-badge" style="margin:0 auto .8rem">SV</div>${errBox(e)}</div></div>`;
@@ -982,7 +1044,7 @@ async function submitBooking(code) {
       name: $("#pb-name").value, phone: $("#pb-phone").value, rdate: $("#pb-date").value,
       rtime: $("#pb-time").value, guests: Number($("#pb-guests").value),
       table_id: $("#pb-table").value ? Number($("#pb-table").value) : null}}, "");
-    $("#pb-ok").innerHTML = `<div class="ok-box">🎉 Booked! Table ${esc(d.table)} on ${esc(d.rdate)}
+    $("#pb-ok").innerHTML = `<div class="ok-box"> Booked! Table ${esc(d.table)} on ${esc(d.rdate)}
       at ${esc(d.rtime)} for ${d.guests} guests.<br>Your booking code: <b>${esc(d.code)}</b> — save it.</div>`;
     $("#pb-err").innerHTML = "";
   } catch (e) { $("#pb-err").innerHTML = errBox(e); }
@@ -1018,14 +1080,14 @@ async function displayScreen(code) {
       const d = await api(`/api/display/${code}`, {}, "");
       el.innerHTML = `<div class="display-wrap">
         <div class="logo-badge" style="margin-bottom:.8rem">SV</div>
-        <h1 style="color:var(--brand)">${esc(d.restaurant)}</h1>
+        <h1>${esc(d.restaurant)}</h1><hr class="brand-rule">
         ${d.amount
           ? `<p class="muted">Scan with any UPI app to pay</p>
              <div class="display-amount">${inr(d.amount)}</div>
              <img class="display-qr" src="/api/qr?data=${encodeURIComponent(d.qr_payload)}" alt="UPI QR">
              <p class="muted">Paying to <b>${esc(d.payee_name || d.restaurant)}</b> · ${esc(d.upi_id || "")}<br>
              Amount is prefilled — just confirm in your app ✓</p>`
-          : `<div class="empty"><span class="big">🙏</span><b>Welcome!</b><br>
+          : `<div class="empty"><span class="big">${icon("flame")}</span><b>Welcome!</b><br>
              Your payment QR will appear here at billing.</div>`}
       </div>`;
     } catch (e) {
@@ -1082,12 +1144,13 @@ async function ownerPanel() {
   const el = $("#app"); loading(el);
   try {
     const list = await api("/api/owner/restaurants", {}, OWNER.token);
+    ownerRestCache = list;
     el.innerHTML = `<div class="main" style="max-width:900px">
-      <div class="spread"><h1>👑 Owner Panel</h1><div class="row">
-        <button class="btn secondary small" onclick="ownerPasswordModal()">🔑 Password</button>
-        <button class="btn secondary small" onclick="ownerRecoveryCode()">🆘 Recovery code</button>
+      <div class="spread"><h1>Owner Panel</h1><div class="row">
+        <button class="btn secondary small" onclick="ownerPasswordModal()">Password</button>
+        <button class="btn secondary small" onclick="ownerRecoveryCode()">Recovery code</button>
         <button class="btn ghost small" onclick="ownerLogout()">Sign out</button></div></div>
-      <button class="btn" onclick="restaurantModal()" style="margin-bottom:1rem">➕ Create restaurant</button>
+      <button class="btn" onclick="restaurantModal()" style="margin-bottom:1rem">Create restaurant</button>
       ${list.length ? list.map(r => `<div class="card">
         <div class="spread"><b>${esc(r.name)}</b>
           <span>${r.active ? '<span class="badge ok">active</span>' : '<span class="badge bad">inactive</span>'}
@@ -1098,10 +1161,10 @@ async function ownerPanel() {
           <a href="/order/${r.code}" target="_blank">Order page</a> ·
           <a href="/book/${r.code}" target="_blank">Booking page</a> ·
           <a href="/display/${r.code}" target="_blank">QR display</a></div>
-        <button class="btn secondary small" onclick='restaurantModal(${JSON.stringify(r)})'>Edit / passcode / activate</button>
-        <button class="btn ghost small" onclick="ownerStaffPins(${r.id},'${esc(r.name)}')">🔑 Staff PINs (forgot PIN?)</button>
+        <button class="btn secondary small" onclick="restaurantModalById(${r.id})">Edit / passcode / activate</button>
+        <button class="btn ghost small" onclick="ownerStaffPins(${r.id})">Staff PINs (forgot PIN?)</button>
       </div>`).join("")
-      : `<div class="empty"><span class="big">🏪</span>No restaurants yet</div>`}
+      : `<div class="empty"><span class="big">${icon("flame")}</span>No restaurants yet</div>`}
       <p><a href="/">← Restaurant app</a></p></div>`;
   } catch (e) {
     OWNER = null; localStorage.removeItem("sv_owner"); ownerScreen();
@@ -1112,7 +1175,7 @@ async function ownerRecoveryCode() {
   if (!confirm("Generate a new one-time recovery code? Any old code stops working.")) return;
   try {
     const d = await api("/api/owner/recovery-code", {method: "POST", body: {}}, OWNER.token);
-    modal(`<h2>🆘 Your recovery code</h2>
+    modal(`<h2>Your recovery code</h2>
       <div class="display-amount" style="font-size:1.6rem">${esc(d.recovery_code)}</div>
       <p class="muted">${esc(d.note)} If you forget your owner password, use
       “Forgot password? Use recovery code” on the owner sign-in screen.</p>
@@ -1120,7 +1183,7 @@ async function ownerRecoveryCode() {
   } catch (e) { toast(e.message); }
 }
 function ownerRecoverModal() {
-  modal(`<h2>🆘 Recover owner password</h2><div id="or-err"></div>
+  modal(`<h2>Recover owner password</h2><div id="or-err"></div>
     <label>Username</label><input id="or-user" value="owner">
     <label>Recovery code</label><input id="or-code" placeholder="XXXX-XXXX-XXXX-XXXX" autocapitalize="characters">
     <label>New password (min 6 characters)</label><input id="or-new" type="password">
@@ -1136,20 +1199,23 @@ async function doOwnerRecover() {
     closeModal(); toast(d.note);
   } catch (e) { $("#or-err").innerHTML = errBox(e); }
 }
-async function ownerStaffPins(rid, rname) {
+async function ownerStaffPins(rid) {
+  const rname = (ownerRestCache.find(x => x.id === rid) || {}).name || "";
   try {
     const list = await api(`/api/owner/restaurants/${rid}/staff`, {}, OWNER.token);
-    modal(`<h2>🔑 Staff PINs — ${esc(rname)}</h2>
+    window._ownerStaffList = list;
+    modal(`<h2>Staff PINs — ${esc(rname)}</h2>
       <p class="muted small">Reset gives a temporary PIN; they must change it on next login.
       Use this if the Admin or any staff forgot their PIN.</p>
       ${list.filter(x => x.active).map(x => `<div class="menu-item">
         <span><b>${esc(x.name)}</b> <span class="small muted">${esc(x.role)} · ${esc(x.shift)}</span></span>
-        <button class="btn secondary small" onclick="ownerResetPin(${rid},${x.id},'${esc(x.name)}')">Reset PIN</button>
+        <button class="btn secondary small" onclick="ownerResetPin(${rid},${x.id})">Reset PIN</button>
       </div>`).join("")}
       <button class="btn ghost" style="margin-top:.8rem" onclick="closeModal()">Close</button>`);
   } catch (e) { toast(e.message); }
 }
-async function ownerResetPin(rid, sid, name) {
+async function ownerResetPin(rid, sid) {
+  const name = ((window._ownerStaffList || []).find(x => x.id === sid) || {}).name || "staff";
   if (!confirm(`Reset PIN for ${name}? Their old PIN will stop working.`)) return;
   try {
     const d = await api(`/api/owner/restaurants/${rid}/staff/${sid}/reset-pin`,
@@ -1163,6 +1229,8 @@ async function ownerResetPin(rid, sid, name) {
 function ownerLogout() {
   OWNER = null; localStorage.removeItem("sv_owner"); ownerScreen();
 }
+let ownerRestCache = [];
+function restaurantModalById(id) { restaurantModal(ownerRestCache.find(x => x.id === id) || null); }
 function restaurantModal(r = null) {
   modal(`<h2>${r ? "Edit restaurant" : "Create restaurant"}</h2><div id="rm-err"></div>
     ${r ? "" : `<label>Restaurant code (customers/staff use this)</label>
