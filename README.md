@@ -72,7 +72,7 @@ staff PINs under Staff → Edit.
 7. **Payment history** (Admin/Cashier): **Payments** screen lists every payment
    (date/time, order/token, table/type, customer, amount, method, received by,
    bill total, balance after, partial/paid-in-full status). Filter by
-   today/yesterday/last 7 days/**last 30 days (default)**/custom dates, method,
+   today/yesterday/last 7 days/last 30 days/**last 60 days (default)**/custom dates, method,
    or search; summary shows
    total + cash/UPI/card split; tap a payment for the full order & bill;
    **Export CSV** downloads the filtered list.
@@ -167,8 +167,9 @@ SPICE_DB=/tmp/test.db python3 tests_smoke.py   # 141 end-to-end checks
   customer display and printed bill so customers pay the right account. If
   UPI ID is empty/invalid, billing shows a clear "UPI not set" message
   instead of a broken QR.
-- **Payment history is kept permanently** (never auto-deleted) — last 30 days
-  is the default view; older history is one custom-date search away.
+- **Payment history is stored for 60 days and kept permanently** (never
+  auto-deleted) — last 60 days is the default view (summary + CSV included);
+  older history is one custom-date search away, for any issue/verification.
 - **Customer numbers are private.** Phone numbers are masked
   (••••••3210) in payment history, order lists, reservations and CSV export.
   Only Admin sees the full number, only in order/payment detail. Booking

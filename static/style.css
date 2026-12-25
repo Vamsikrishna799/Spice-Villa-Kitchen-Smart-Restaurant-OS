@@ -915,3 +915,25 @@ th{color:var(--muted)}th,td{border-bottom-color:var(--line2)}
 *{transition-duration:.15s!important}
 .card,.auth-card,.modal{animation:none!important}
 @media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
+
+/* ---- customer pages: small, gentle, stress-free effects ---- */
+@keyframes softIn{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}
+@keyframes steamSway{0%,100%{transform:translateY(0) rotate(-1.5deg);opacity:.75}50%{transform:translateY(-4px) rotate(1.5deg);opacity:1}}
+.public-page .public-hero{animation:softIn .55s ease both!important}
+.public-page .card{animation:softIn .5s ease both!important}
+.public-page .card:nth-of-type(2){animation-delay:.06s!important}
+.public-page .card:nth-of-type(3){animation-delay:.12s!important}
+.public-page .food-art svg{animation:steamSway 3.6s ease-in-out infinite}
+.public-page .food-art svg:nth-child(2){animation-delay:.7s}
+.public-page .food-art svg:nth-child(3){animation-delay:1.4s}
+.public-page .menu-item{transition:background .2s ease,transform .2s ease!important;border-radius:12px}
+.public-page .menu-item:hover{background:rgba(125,155,118,.09);transform:translateY(-1px)}
+.public-page .btn{transition:transform .15s ease,box-shadow .2s ease,filter .2s ease!important}
+.public-page .btn:hover{filter:brightness(1.04)}
+.public-page .btn:active,.public-page .qty-ctl button:active{transform:scale(.97)}
+.public-page .chip{transition:all .2s ease!important}
+.public-page .chip:hover{transform:translateY(-1px)}
+@media(prefers-reduced-motion:reduce){
+  .public-page .public-hero,.public-page .card,.public-page .food-art svg{animation:none!important}
+  .public-page .menu-item:hover,.public-page .chip:hover{transform:none}
+}

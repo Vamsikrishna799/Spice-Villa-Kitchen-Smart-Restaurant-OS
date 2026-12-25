@@ -1279,11 +1279,12 @@ function payPresetRange(preset) {
   if (preset === "yesterday") { const y = new Date(d); y.setDate(y.getDate() - 1); return [iso(y), iso(y)]; }
   if (preset === "week") { const w = new Date(d); w.setDate(w.getDate() - 6); return [iso(w), todayS]; }
   if (preset === "month") { const w = new Date(d); w.setDate(w.getDate() - 29); return [iso(w), todayS]; }
+  if (preset === "days60") { const w = new Date(d); w.setDate(w.getDate() - 59); return [iso(w), todayS]; }
   return [todayS, todayS];
 }
 async function scrPayments(el) {
-  if (!payFilter) { const [f, t] = payPresetRange("month");
-    payFilter = {preset: "month", from: f, to: t, method: "", q: ""}; }
+  if (!payFilter) { const [f, t] = payPresetRange("days60");
+    payFilter = {preset: "days60", from: f, to: t, method: "", q: ""}; }
   const f = payFilter;
   const qs = new URLSearchParams({date_from: f.from, date_to: f.to,
     ...(f.method ? {method: f.method} : {}), ...(f.q ? {q: f.q} : {})});
@@ -1295,7 +1296,7 @@ async function scrPayments(el) {
   el.innerHTML = `<h1>Payment History</h1>
     <div class="card">
       <div class="row">${presetBtn("today", "Today")}${presetBtn("yesterday", "Yesterday")}
-        ${presetBtn("week", "Last 7 days")}${presetBtn("month", "Last 30 days")}${presetBtn("custom", "Custom dates")}</div>
+        ${presetBtn("week", "Last 7 days")}${presetBtn("month", "Last 30 days")}${presetBtn("days60", "Last 60 days")}${presetBtn("custom", "Custom dates")}</div>
       ${f.preset === "custom" ? `<div class="row" style="margin-top:.7rem">
         <div style="flex:1;min-width:140px"><label>From</label>
           <input type="date" id="pay-from" value="${f.from}"></div>
@@ -1317,7 +1318,7 @@ async function scrPayments(el) {
         <button class="btn" style="margin-top:1.2rem" onclick="payExportCsv()">Export CSV</button>
       </div>
       <p class="small muted" style="margin:.6rem 0 0">Showing ${esc(d.from)} to ${esc(d.to)} ·
-        tap a payment to see the full order & bill. History is kept permanently (30+ days). Customer numbers are masked for privacy.</p>
+        tap a payment to see the full order & bill. Payment history is stored for 60 days and kept permanently — never auto-deleted. Older payments: use Custom dates. Customer numbers are masked for privacy.</p>
     </div>
     <div class="grid c2">
       <div class="card stat"><div class="muted small">Total collected</div>
@@ -1439,7 +1440,7 @@ async function saveSettings() {
 
 /* ================= public customer pages ================= */
 function publicShell(restaurant, inner) {
-  return `<div class="main" style="max-width:780px">
+  return `<div class="main public-page" style="max-width:780px">
     <button class="btn ghost small back-btn" onclick="if(history.length>1)history.back();else location.href='/'">← Back</button>
     <div class="public-hero">
       <div class="logo-badge" style="margin:0 auto">SV</div>

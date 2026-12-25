@@ -339,6 +339,33 @@ req = urllib.request.Request(BASE + f"/api/payments/export.csv?date_from={from30
                              headers={"Authorization": "Bearer " + cashier})
 with urllib.request.urlopen(req) as r: csv30 = r.read().decode()
 check("30-day CSV export works", "Summary" in csv30 and "9812345678" not in csv30)
+# 60-day storage: payment 59 days old included, 61 days old outside preset but kept permanently
+import os as _os, sqlite3 as _sq
+_db = _os.environ.get("SPICE_TEST_DB", "/tmp/test.db")
+if _os.path.exists(_db):
+    _c = _sq.connect(_db)
+    _rid = _c.execute("SELECT restaurant_id FROM orders WHERE id=?", (oid,)).fetchone()[0]
+    for _days, _amt in [(59, 59.11), (61, 61.22)]:
+        _d = _today_ist - _d2.timedelta(days=_days)
+        _c.execute("INSERT INTO payments(restaurant_id,order_id,amount,method,by_staff,created) VALUES(?,?,?,?,?,?)",
+                   (_rid, oid, _amt, "cash", "Test", f"{_d.isoformat()}T06:30:00"))
+    _c.commit(); _c.close()
+    from60 = (_today_ist - _d2.timedelta(days=59)).isoformat()
+    s, ph60 = call("GET", f"/api/payments?date_from={from60}&date_to={_today_ist.isoformat()}", token=admin)
+    _amts = [p["amount"] for p in ph60["payments"]]
+    check("60-day history includes 59-day-old payment", s == 200 and 59.11 in _amts, str(_amts))
+    check("60-day history excludes 61-day-old payment", 61.22 not in _amts)
+    check("60-day summary includes old payment", ph60["summary"]["cash"] >= 59.11, str(ph60["summary"]))
+    from61 = (_today_ist - _d2.timedelta(days=61)).isoformat()
+    s, ph61 = call("GET", f"/api/payments?date_from={from61}&date_to={from61}", token=admin)
+    check("61-day-old payment kept permanently (custom dates)", s == 200
+          and 61.22 in [p["amount"] for p in ph61["payments"]], str(ph61.get("summary")))
+    req = urllib.request.Request(BASE + f"/api/payments/export.csv?date_from={from60}&date_to={_today_ist.isoformat()}",
+                                 headers={"Authorization": "Bearer " + cashier})
+    with urllib.request.urlopen(req) as r: csv60 = r.read().decode()
+    check("60-day CSV export includes 59-day payment, not 61-day", "59.11" in csv60 and "61.22" not in csv60)
+else:
+    check("60-day tests need SPICE_TEST_DB", False, _db)
 # security headers
 req = urllib.request.Request(BASE + "/api/health")
 with urllib.request.urlopen(req) as r: hdrs = r.headers
