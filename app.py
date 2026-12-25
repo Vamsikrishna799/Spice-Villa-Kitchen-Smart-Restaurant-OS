@@ -1318,7 +1318,8 @@ def display_state(code: str):
 
 @app.get("/api/qr")
 def qr_png(data: str):
-    if len(data) > 500 or not data.startswith("upi://pay?"):
+    if len(data) > 500 or not (data.startswith("upi://pay?")
+                               or data.startswith(("https://", "http://"))):
         raise HTTPException(400, "Invalid QR data")
     img = qrcode.make(data)
     buf = io.BytesIO(); img.save(buf, format="PNG")

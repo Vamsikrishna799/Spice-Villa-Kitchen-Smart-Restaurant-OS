@@ -24,6 +24,12 @@ def check(name, cond, extra=""):
 
 print("== health / owner ==")
 s, d = call("GET", "/api/health"); check("health", s == 200)
+import urllib.parse as _up
+for _label, _data in [("order-link QR PNG", "https://example.com/order/SPICE"),
+                      ("UPI QR PNG", "upi://pay?pa=a@okbank&am=10")]:
+    with urllib.request.urlopen(BASE + "/api/qr?data=" + _up.quote(_data)) as _r:
+        _png = _r.read()
+    check(_label, _r.status == 200 and _png[:8] == b"\x89PNG\r\n\x1a\n")
 s, d = call("POST", "/api/owner/login", {"username": "owner", "password": "wrong"})
 check("owner wrong password rejected", s == 401)
 s, d = call("POST", "/api/owner/login", {"username": "owner", "password": "owner123"})
@@ -324,8 +330,9 @@ check("order list masks phone even for admin", mine and "981234" not in mine[0][
 s, rl = call("GET", "/api/reservations", token=cashier)
 check("cashier reservations mask phones", all("984509" not in (r["phone"] or "") for r in rl))
 # 30-day range includes today's payments; summary consistent
-from30 = (_d2.date.today() - _d2.timedelta(days=29)).isoformat()
-s, ph30 = call("GET", f"/api/payments?date_from={from30}&date_to={_d2.date.today().isoformat()}", token=admin)
+_today_ist = (_d2.datetime.now(_d2.timezone.utc) + _d2.timedelta(hours=5, minutes=30)).date()
+from30 = (_today_ist - _d2.timedelta(days=29)).isoformat()
+s, ph30 = call("GET", f"/api/payments?date_from={from30}&date_to={_today_ist.isoformat()}", token=admin)
 check("30-day payment history works", s == 200 and ph30["summary"]["count"] >= 3
       and ph30["from"] == from30, str(ph30.get("summary")))
 req = urllib.request.Request(BASE + f"/api/payments/export.csv?date_from={from30}",

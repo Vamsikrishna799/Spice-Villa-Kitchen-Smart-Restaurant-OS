@@ -556,11 +556,8 @@ async function scrDashboard(el) {
       ${["Admin","Manager","Kitchen"].includes(S.staff.role)
         ? `<button class="btn secondary" onclick="appShell('kitchen')">${icon("kitchen")} Kitchen</button>` : ""}
     </div>
-    ${["Admin","Manager","Cashier"].includes(S.staff.role) ? orderLinkCard() : ""}
-    <p class="small muted" style="margin-top:1.2rem">Customer links —
-      Order: <a href="/order/${S.code}" target="_blank">/order/${S.code}</a> ·
-      Book table: <a href="/book/${S.code}" target="_blank">/book/${S.code}</a> ·
-      QR display: <a href="/display/${S.code}" target="_blank">/display/${S.code}</a></p>`;
+    ${["Admin","Manager","Cashier"].includes(S.staff.role) ? orderLinkCard(true) : ""}
+    <p class="dash-footer"><a href="/book/${S.code}" target="_blank">Book a table</a><span>·</span><a href="/display/${S.code}" target="_blank">QR display</a></p>`;
 }
 async function toggleOnline(on) {
   try { await POST(`/api/settings/online/${on ? 1 : 0}`, {});
@@ -574,8 +571,15 @@ async function updateOnlineBadge() {
     if (b && d.pending_confirmation) { b.textContent = d.pending_confirmation; b.style.display = ""; }
   } catch {}
 }
-function orderLinkCard() {
+function orderLinkCard(compact) {
   const url = location.origin + "/order/" + S.code;
+  if (compact) return `<div class="card online-link-compact">
+    <img class="online-qr-sm" src="/api/qr?data=${encodeURIComponent(url)}" alt="Scan to order online">
+    <div class="online-link-meta"><b>Online order link</b>
+      <a href="/order/${S.code}" target="_blank">${url.replace(/^https?:\/\//, "")}</a></div>
+    <div class="online-link-actions">
+      <button class="btn secondary small" onclick="copyOrderLink()">Copy</button>
+      <button class="btn small" onclick="shareOrderLink()">Share</button></div></div>`;
   return `<div class="card online-link-card"><h2>📱 Customer online order link</h2>
     <p class="small muted">Share this link / QR with customers. Their orders arrive in <b>Online Orders</b> for confirmation.</p>
     <div class="row"><input readonly value="${url}" onclick="this.select()" style="flex:1;min-width:200px;margin:0">
