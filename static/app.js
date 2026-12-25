@@ -556,7 +556,6 @@ async function scrDashboard(el) {
       ${["Admin","Manager","Kitchen"].includes(S.staff.role)
         ? `<button class="btn secondary" onclick="appShell('kitchen')">${icon("kitchen")} Kitchen</button>` : ""}
     </div>
-    ${["Admin","Manager","Cashier"].includes(S.staff.role) ? orderLinkCard(true) : ""}
     <p class="dash-footer"><a href="/book/${S.code}" target="_blank">Book a table</a><span>·</span><a href="/display/${S.code}" target="_blank">QR display</a></p>`;
 }
 async function toggleOnline(on) {
