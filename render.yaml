@@ -12,6 +12,10 @@ services:
     envVars:
       - key: SPICE_DB
         value: /data/spice_villa.db
+      # Signing secret for 30-day sessions that survive redeploys.
+      # Render generates it once and keeps it stable across deploys.
+      - key: SPICE_SECRET
+        generateValue: true
       # PORT is provided automatically by Render.
     disk:
       name: spice-villa-data

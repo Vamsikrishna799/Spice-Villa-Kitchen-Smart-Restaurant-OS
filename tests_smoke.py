@@ -378,6 +378,18 @@ tmp_tok = d["token"]
 call("POST", "/api/logout", {}, token=tmp_tok)
 s, d = call("GET", "/api/dashboard", token=tmp_tok)
 check("logout invalidates session", s == 401)
+# signed stateless sessions: survive restarts/redeploys, 30-day sliding refresh
+s, d = call("POST", "/api/staff/login", {**{"code": "SPICE", "staff_id": staff["Gowtham"]["id"], "pin": "3334"}})
+check("session token is signed v1 token", s == 200 and d["token"].startswith("v1.") and d["token"].count(".") == 2)
+sig_tok = d["token"]
+s, d = call("GET", "/api/session", token=sig_tok)
+check("session refresh returns fresh token + staff", s == 200 and d.get("token", "").startswith("v1.")
+      and d["staff"]["name"] == "Gowtham", str(d)[:200])
+tampered = sig_tok[:-2] + ("aa" if not sig_tok.endswith("aa") else "bb")
+s, d = call("GET", "/api/dashboard", token=tampered)
+check("tampered session token rejected", s == 401)
+s, d = call("GET", "/api/dashboard", token=sig_tok)
+check("signed token still valid after refresh check", s == 200)
 # cross-restaurant: payment history of TEST2 still separate (admin2 from earlier, may be deactivated restaurant)
 # rate limit: hammer a fake restaurant code (does not affect real logins)
 codes = []
@@ -405,7 +417,8 @@ s, d = call("POST", "/api/staff/login", {"code": "SPICE", "staff_id": vamsi_id, 
 check("temp PIN works and forces change", s == 200 and d["must_change"] is True, str(d))
 admin = d["token"]
 s, d = call("POST", "/api/staff/pin", {"current": "4321", "new": "1111"}, token=admin)
-check("admin sets own PIN again", s == 200)
+check("admin sets own PIN again", s == 200 and d.get("token"))
+admin = d["token"]  # PIN change rotates session; old token invalidated
 s, d = call("POST", f"/api/owner/restaurants/{spice['id']}/staff/{vamsi_id}/reset-pin",
             {"pin": "4321"}, token=cashier)
 check("non-owner cannot reset PINs via owner route", s == 403)

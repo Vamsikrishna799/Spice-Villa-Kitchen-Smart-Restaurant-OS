@@ -10,15 +10,90 @@ function toast(msg) {
   const t = $("#toast"); t.textContent = msg; t.classList.add("show");
   clearTimeout(t._h); t._h = setTimeout(() => t.classList.remove("show"), 2800);
 }
+let _reconnectShown = false;
+function reconnectBanner(show) {
+  let el = document.getElementById("reconnect-bar");
+  if (show && !el) {
+    el = document.createElement("div");
+    el.id = "reconnect-bar";
+    el.style.cssText = "position:fixed;top:0;left:0;right:0;z-index:9999;background:#7a1f1f;" +
+      "color:#fff;text-align:center;padding:.55rem 1rem;font-size:.92rem";
+    el.textContent = "Reconnecting… please wait, your work is safe on this device.";
+    document.body.appendChild(el);
+  } else if (!show && el) el.remove();
+}
+function rememberDevice(code, restaurant, staff) {
+  try { localStorage.setItem("sv_device", JSON.stringify({
+    code, restaurantName: restaurant && restaurant.name,
+    staff: staff && {id: staff.id, name: staff.name, role: staff.role, shift: staff.shift}})); } catch {}
+}
+function deviceMemory() {
+  try { return JSON.parse(localStorage.getItem("sv_device") || "null"); } catch { return null; }
+}
+let _sessionGone = false;
+function sessionGone() {
+  // Token truly invalid (PIN reset / deactivated): keep cart draft + device
+  // memory, go straight to PIN pad — one PIN entry, no full sign-in.
+  if (_sessionGone) return; _sessionGone = true;
+  const dev = deviceMemory();
+  S = null; localStorage.removeItem("sv_session");
+  setTimeout(() => { _sessionGone = false; }, 3000);
+  if (dev && dev.code && dev.staff) {
+    toast("Enter your PIN to continue");
+    pinPad(dev.code, {name: dev.restaurantName || ""}, dev.staff, true);
+  } else landing(dev ? dev.code : "");
+}
 async function api(path, opts = {}, token) {
   const headers = {"Content-Type": "application/json"};
   const tok = token || (S && S.token);
   if (tok) headers.Authorization = "Bearer " + tok;
-  const r = await fetch(path, {...opts, headers,
-    body: opts.body ? JSON.stringify(opts.body) : undefined});
-  let data = null; try { data = await r.json(); } catch {}
-  if (!r.ok) throw new Error((data && data.detail) || "Something went wrong. Try again.");
-  return data;
+  const method = (opts.method || "GET").toUpperCase();
+  // Auto-retry through cold starts / network blips instead of erroring out.
+  // 502/503/504 = gateway, app never saw the request, safe to retry any method.
+  // Network failure: retry reads; writes get one careful retry after reconnect.
+  const delays = [1500, 3000, 5000, 8000, 12000, 15000, 15000];
+  let lastErr = null;
+  for (let attempt = 0; attempt <= delays.length; attempt++) {
+    let r;
+    try {
+      r = await fetch(path, {...opts, headers,
+        body: opts.body ? JSON.stringify(opts.body) : undefined});
+    } catch (e) {
+      lastErr = e;
+      if (attempt < delays.length && (method === "GET" || attempt < 2)) {
+        reconnectBanner(true);
+        await new Promise(res => setTimeout(res, delays[attempt]));
+        continue;
+      }
+      reconnectBanner(false);
+      throw new Error("Connection problem. Check internet and try again — your cart is saved on this device.");
+    }
+    if ([502, 503, 504].includes(r.status) && attempt < delays.length) {
+      reconnectBanner(true);
+      await new Promise(res => setTimeout(res, delays[attempt]));
+      continue;
+    }
+    reconnectBanner(false);
+    // Sliding refresh: server may hand back a fresh token.
+    const fresh = r.headers.get("X-New-Token");
+    if (fresh) {
+      if (S && tok === S.token) { S.token = fresh; localStorage.setItem("sv_session", JSON.stringify(S)); }
+      else if (OWNER && tok === OWNER.token) { OWNER.token = fresh; localStorage.setItem("sv_owner", JSON.stringify(OWNER)); }
+    }
+    let data = null; try { data = await r.json(); } catch {}
+    if (!r.ok) {
+      const msg = (data && data.detail) || "Something went wrong. Try again.";
+      if (r.status === 401 && S && tok === S.token &&
+          !path.includes("/login") && !path.includes("/api/open")) {
+        sessionGone();
+        throw new Error("Enter your PIN to continue");
+      }
+      throw new Error(msg);
+    }
+    return data;
+  }
+  reconnectBanner(false);
+  throw lastErr || new Error("Connection problem. Try again.");
 }
 const GET = p => api(p);
 const POST = (p, body) => api(p, {method: "POST", body});
@@ -128,6 +203,37 @@ function icon(name, cls) {
 
 function initials(name) { return name.split(" ").map(w => w[0]).slice(0, 2).join("").toUpperCase(); }
 
+
+/* ---- live clock + greeting (Asia/Kolkata) ---- */
+let clockTimer = null;
+function istParts() {
+  const f = new Intl.DateTimeFormat("en-IN", {timeZone: "Asia/Kolkata",
+    weekday: "long", day: "numeric", month: "long", year: "numeric",
+    hour: "numeric", minute: "2-digit", second: "2-digit", hour12: true});
+  const parts = {}; f.formatToParts(new Date()).forEach(x => parts[x.type] = x.value);
+  const h24 = Number(new Intl.DateTimeFormat("en-GB", {timeZone: "Asia/Kolkata",
+    hour: "2-digit", hour12: false}).format(new Date())) % 24;
+  return {...parts, h24};
+}
+function greeting() {
+  const h = istParts().h24;
+  return h < 12 ? "Good morning" : h < 17 ? "Good afternoon" : "Good evening";
+}
+function clockText() {
+  const p = istParts();
+  return `${p.weekday}, ${p.day} ${p.month} ${p.year} · ${p.hour}:${p.minute}:${p.second} ${String(p.dayPeriod || "").toUpperCase()} IST`;
+}
+function tickClock() {
+  document.querySelectorAll(".live-clock").forEach(el => el.textContent = clockText());
+  const g = document.getElementById("dash-greeting");
+  if (g && S) g.textContent = `${greeting()}, ${S.staff.name}`;
+}
+function startClock() {
+  clearInterval(clockTimer);
+  tickClock();
+  clockTimer = setInterval(tickClock, 1000);
+}
+
 /* ================= routing ================= */
 function route() {
   clearInterval(pollTimer);
@@ -138,7 +244,10 @@ function route() {
   if (m = p.match(/^\/display\/([\w-]+)/)) return displayScreen(m[1].toUpperCase());
   if (p === "/owner") return ownerScreen();
   if (S && S.token) return appShell("dashboard");
-  landing();
+  const dev = deviceMemory();
+  if (dev && dev.code && dev.staff)
+    return pinPad(dev.code, {name: dev.restaurantName || ""}, dev.staff, true);
+  landing(dev ? dev.code : "");
 }
 window.addEventListener("popstate", e => {
   const entry = e.state && e.state.sv;
@@ -151,6 +260,7 @@ window.addEventListener("popstate", e => {
 
 /* ================= landing / staff login ================= */
 function landing(prefillCode = "") {
+  if (!prefillCode) { const d = deviceMemory(); if (d && d.code) prefillCode = d.code; }
   navPush({kind: "landing"});
   $("#app").innerHTML = `
   <div class="auth-wrap"><div class="auth-card">
@@ -182,6 +292,8 @@ async function openRestaurant() {
   const btn = $("#open-btn"); btn.disabled = true; btn.innerHTML = '<span class="spinner"></span> Opening…';
   try {
     const d = await POST("/api/open", {code, passcode: pass});
+    const dev = deviceMemory();
+    rememberDevice(code, d.restaurant, dev && dev.code === code ? dev.staff : null);
     staffSelect(code, d.restaurant, d.staff);
   } catch (e) {
     $("#land-err").innerHTML = errBox(e);
@@ -210,12 +322,14 @@ function pinPadById(id) {
   const staff = ctx.staff.find(x => x.id === id); if (!staff) return;
   pinPad(ctx.code, ctx.restaurant, staff);
 }
-function pinPad(code, restaurant, staff) {
+function pinPad(code, restaurant, staff, remembered = false) {
   pinBuf = "";
   navPush({kind: "pin", staffId: staff.id});
   $("#app").innerHTML = `
   <div class="auth-wrap"><div class="auth-card">
-    <div style="text-align:left">${backBtn("Back to profiles")}</div>
+    <div style="text-align:left">${remembered
+      ? `<button class="btn ghost small back-btn" onclick="landing('${esc(code)}')">← Different staff / restaurant</button>`
+      : backBtn("Back to profiles")}</div>
     <div style="text-align:center">
       <div class="avatar lg">${initials(staff.name)}</div><b>${esc(staff.name)}</b>
       <div class="small muted">${esc(staff.role)} · ${esc(staff.shift)} shift</div></div>
@@ -223,7 +337,7 @@ function pinPad(code, restaurant, staff) {
     <div class="pin-dots" id="pin-dots">${"<span></span>".repeat(4)}</div>
     <div class="pin-pad">
       ${[1,2,3,4,5,6,7,8,9].map(n => `<button onclick="pinKey('${n}')">${n}</button>`).join("")}
-      <button class="util" onclick="openRestaurantBack('${esc(code)}')">←</button>
+      <button class="util" onclick="${remembered ? `landing('${esc(code)}')` : `openRestaurantBack('${esc(code)}')`}">←</button>
       <button onclick="pinKey('0')">0</button>
       <button class="util" onclick="pinKey('back')">⌫</button>
     </div>
@@ -253,6 +367,7 @@ async function pinKey(k) {
       const d = await POST("/api/staff/login", {code, staff_id: staff.id, pin: pinBuf});
       S = {token: d.token, staff: d.staff, restaurant: d.restaurant, code};
       localStorage.setItem("sv_session", JSON.stringify(S));
+      rememberDevice(code, d.restaurant, d.staff);
       toast(`Welcome, ${d.staff.name}`);
       appShell("dashboard");
       if (d.must_change) setTimeout(() => changePinModal(true), 400);
@@ -273,13 +388,17 @@ function changePinModal(forced = false) {
 }
 async function doChangePin() {
   try {
-    await POST("/api/staff/pin", {current: $("#cp-cur").value, new: $("#cp-new").value});
+    const d = await POST("/api/staff/pin", {current: $("#cp-cur").value, new: $("#cp-new").value});
+    if (d.token && S) { S.token = d.token; localStorage.setItem("sv_session", JSON.stringify(S)); }
     closeModal(); toast("PIN changed ✓");
   } catch (e) { $("#cp-err").innerHTML = errBox(e); }
 }
 async function logout() {
   try { await POST("/api/logout", {}); } catch {}
-  S = null; localStorage.removeItem("sv_session"); navStack = []; landing();
+  S = null; localStorage.removeItem("sv_session"); clearCartDraft(); navStack = [];
+  const dev = deviceMemory();
+  if (dev && dev.code && dev.staff) pinPad(dev.code, {name: dev.restaurantName || ""}, dev.staff, true);
+  else landing();
 }
 
 /* ================= app shell ================= */
@@ -319,6 +438,7 @@ function appShell(screen) {
         <div class="who"><div class="avatar">${initials(S.staff.name)}</div>
         <div><b>${esc(S.staff.name)}</b><div class="muted small">${esc(role)} · ${esc(S.restaurant.name)}</div></div></div>
         </div><div class="row">
+          <div class="small muted live-clock" style="text-align:right"></div>
           <button class="icon-btn" title="Notifications" onclick="showNotifications()">${icon("bell")}</button>
           <button class="btn ghost small" onclick="logout()">${icon("lock")} Lock</button>
         </div></div>
@@ -329,6 +449,7 @@ function appShell(screen) {
         <span class="ic">${icon(n[1])}</span>${n[2]}</button>`).join("")}
     </nav>
   </div>`;
+  startClock();
   const el = $("#screen"); loading(el);
   ({dashboard: scrDashboard, orders: scrOrders, neworder: scrNewOrder, kitchen: scrKitchen,
     tables: scrTables, menu: scrMenu, reservations: scrReservations, staff: scrStaff,
@@ -362,8 +483,8 @@ async function scrDashboard(el) {
   cards.push(["calendar", "Bookings today", d.today_reservations, "reservations"]);
   if (d.my_orders !== undefined) cards.push(["staff", "My orders", d.my_orders, `${d.unread} new notifications`]);
   el.innerHTML = `<div class="hero"><p class="tagline" style="margin:0 0 .3rem">${esc(S.restaurant.name)}</p>
-    <h1>Namaste, ${esc(d.name)}</h1>
-    <div class="sub">${esc(S.staff.role)} · ${new Date().toLocaleDateString("en-IN", {weekday:"long", day:"numeric", month:"long"})}</div></div>
+    <h1 id="dash-greeting">${greeting()}, ${esc(d.name)}</h1>
+    <div class="sub">${esc(S.staff.role)} · <span class="live-clock"></span></div></div>
     <div class="card spread"><div><b>Online orders</b>
       <div class="small muted">${d.online_on ? "Customers can order online" : "Online ordering is closed"}</div></div>
       ${S.staff.role === "Admin"
@@ -424,6 +545,32 @@ async function scrOrders(el) {
 
 /* ---- new order / item picker ---- */
 let cart = {}; let menuCache = [];
+let cartDraftKey = "sv_cart_draft";
+function saveCartDraft(extra) {
+  try {
+    const prev = JSON.parse(localStorage.getItem(cartDraftKey) || "{}");
+    localStorage.setItem(cartDraftKey, JSON.stringify({...prev, cart, ...(extra || {}), saved: Date.now()}));
+  } catch {}
+}
+function loadCartDraft() {
+  try { return JSON.parse(localStorage.getItem(cartDraftKey) || "null"); } catch { return null; }
+}
+function clearCartDraft() { try { localStorage.removeItem(cartDraftKey); } catch {} }
+function restoreCart() {
+  const d = loadCartDraft();
+  cart = (d && d.cart && typeof d.cart === "object") ? d.cart : {};
+  return d;
+}
+function refreshCartTotal() {
+  const tot = document.getElementById("cart-total");
+  if (!tot) return;
+  const sum = cartItems().reduce((a, i) => {
+    const m = menuCache.find(x => x.id === i.menu_item_id);
+    return a + (m && m.price ? m.price * i.qty : 0);
+  }, 0);
+  const n = cartItems().reduce((a, i) => a + i.qty, 0);
+  tot.textContent = n ? `${n} item(s) · ${inr(sum)} + GST` : "Cart is empty";
+}
 function cartItems() {
   return Object.entries(cart).filter(([, q]) => q > 0)
     .map(([id, qty]) => ({menu_item_id: Number(id), qty}));
@@ -447,6 +594,8 @@ function menuPickerHTML(showPrices = true) {
 }
 function cartQty(id, delta) {
   cart[id] = Math.max(0, (cart[id] || 0) + delta);
+  if (!cart[id]) delete cart[id];
+  saveCartDraft();
   const el = document.getElementById("qty-" + id); if (el) el.textContent = cart[id];
   const tot = document.getElementById("cart-total");
   if (tot) {
@@ -459,7 +608,8 @@ function cartQty(id, delta) {
   }
 }
 async function scrNewOrder(el) {
-  cart = {};
+  cartDraftKey = "sv_cart_draft";
+  const draft = restoreCart();
   const [menu, tables, waiters] = await Promise.all([
     GET("/api/menu"), GET("/api/tables"),
     ["Admin","Manager","Cashier"].includes(S.staff.role) ? GET("/api/waiters") : Promise.resolve([])]);
@@ -483,6 +633,25 @@ async function scrNewOrder(el) {
       <b id="cart-total">Cart is empty</b>
       <button class="btn" id="no-submit" onclick="submitOrder()">Send to Kitchen ➜</button>
     </div>`;
+  // Restore in-progress order draft (survives refresh / session re-entry)
+  if (draft) {
+    if (draft.type) { $("#no-type").value = draft.type;
+      $("#no-table-wrap").style.display = draft.type === "dinein" ? "block" : "none"; }
+    if (draft.table_id && $("#no-table")) $("#no-table").value = draft.table_id;
+    if (draft.waiter_id && $("#no-waiter")) $("#no-waiter").value = draft.waiter_id;
+    if (draft.customer_name) $("#no-name").value = draft.customer_name;
+    if (draft.phone) $("#no-phone").value = draft.phone;
+    if (Object.keys(cart).length) toast("Restored your in-progress order");
+  }
+  refreshCartTotal();
+  const saveForm = () => saveCartDraft({type: $("#no-type").value,
+    table_id: $("#no-table") ? $("#no-table").value : "",
+    waiter_id: $("#no-waiter") ? $("#no-waiter").value : "",
+    customer_name: $("#no-name").value, phone: $("#no-phone").value});
+  ["no-type","no-table","no-waiter","no-name","no-phone"].forEach(id => {
+    const f = document.getElementById(id);
+    if (f) { f.addEventListener("change", saveForm); f.addEventListener("input", saveForm); }
+  });
 }
 async function submitOrder() {
   const items = cartItems();
@@ -497,6 +666,7 @@ async function submitOrder() {
     const o = await POST("/api/orders", {type, table_id: tableId,
       waiter_id: $("#no-waiter") && $("#no-waiter").value ? Number($("#no-waiter").value) : null,
       customer_name: $("#no-name").value, phone, items});
+    clearCartDraft(); cart = {};
     toast(`Order ${o.code} sent to kitchen ✓`);
     orderDetail(o.id);
   } catch (e) { toast(e.message); btn.disabled = false; btn.textContent = "Send to Kitchen ➜"; }
@@ -617,7 +787,7 @@ async function setOrderStatus(oid, status) {
   catch (e) { toast(e.message); }
 }
 async function addItemsModal(oid) {
-  cart = {}; menuCache = await GET("/api/menu");
+  cartDraftKey = "sv_cart_addon"; cart = {}; menuCache = await GET("/api/menu");
   modal(`<h2>Add items</h2><p class="muted small">Add-on items go to kitchen as a new ticket.
     Bill stays one consolidated bill.</p>
     <div style="max-height:46dvh;overflow:auto">${menuPickerHTML()}</div>
@@ -630,6 +800,7 @@ async function submitAddItems(oid) {
   if (!items.length) return toast("Add at least one item");
   try {
     await POST(`/api/orders/${oid}/items`, items);
+    clearCartDraft(); cart = {};
     closeModal(); toast("Add-on sent to kitchen ✓"); orderDetail(oid);
   } catch (e) { toast(e.message); }
 }
@@ -1090,7 +1261,8 @@ async function publicOrder(code) {
   const el = $("#app"); loading(el);
   try {
     const d = await api(`/api/public/${code}`, {}, "");
-    cart = {}; menuCache = d.menu;
+    cartDraftKey = "sv_cart_public_" + code;
+    const draft = restoreCart(); menuCache = d.menu;
     if (!d.restaurant.online_on) {
       el.innerHTML = publicShell(d.restaurant, `
         <div class="card center"><div class="empty"><span class="big">${icon("flame")}</span>
@@ -1117,6 +1289,22 @@ async function publicOrder(code) {
         <button class="btn" id="po-submit" onclick="submitPublicOrder('${code}')">Place order ➜</button>
       </div>
       <p class="center"><a href="/book/${code}">Book a table</a></p>`);
+    if (draft) {
+      if (draft.customer_name) $("#po-name").value = draft.customer_name;
+      if (draft.phone) $("#po-phone").value = draft.phone;
+      if (draft.type) { $("#po-type").value = draft.type;
+        $("#po-addr-wrap").style.display = draft.type === "delivery" ? "block" : "none"; }
+      if (draft.address) $("#po-address").value = draft.address;
+      if (Object.keys(cart).length) toast("Restored your in-progress order");
+    }
+    refreshCartTotal();
+    const saveForm = () => saveCartDraft({customer_name: $("#po-name").value,
+      phone: $("#po-phone").value, type: $("#po-type").value,
+      address: $("#po-address").value});
+    ["po-name","po-phone","po-type","po-address"].forEach(id => {
+      const f = document.getElementById(id);
+      if (f) { f.addEventListener("change", saveForm); f.addEventListener("input", saveForm); }
+    });
   } catch (e) {
     el.innerHTML = `<div class="auth-wrap"><div class="auth-card">
       <div class="logo-badge" style="margin:0 auto .8rem">SV</div>${errBox(e)}
@@ -1134,6 +1322,7 @@ async function submitPublicOrder(code) {
     const d = await api(`/api/public/${code}/order`, {method: "POST", body: {
       customer_name: $("#po-name").value, phone,
       type: $("#po-type").value, address: $("#po-address").value, items}}, "");
+    clearCartDraft(); cart = {};
     $("#app").innerHTML = `<div class="auth-wrap"><div class="auth-card">
       <div class="center" style="color:var(--gold)">${icon("check")}</div><h1>Order received!</h1>
       <p>Your token number</p><div class="token-big">#${d.token}</div>
@@ -1283,8 +1472,9 @@ function ownerPasswordModal() {
 }
 async function doOwnerPassword() {
   try {
-    await api("/api/owner/password", {method: "POST",
+    const d = await api("/api/owner/password", {method: "POST",
       body: {current: $("#op-cur").value, new: $("#op-new").value}}, OWNER.token);
+    if (d.token) { OWNER.token = d.token; localStorage.setItem("sv_owner", JSON.stringify(OWNER)); }
     closeModal(); toast("Owner password changed ✓");
   } catch (e) { $("#op-err").innerHTML = errBox(e); }
 }

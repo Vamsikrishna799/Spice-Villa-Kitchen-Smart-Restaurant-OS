@@ -126,6 +126,16 @@ generates PWA icons, serves on `$PORT`, and health-checks `/api/health`.
   `http://<pc-ip>:8000` from phones/tablets on the same Wi-Fi. Works fully
   offline inside the restaurant (online customer ordering needs hosting).
 
+**Sessions (no repeated sign-in):** staff/owner sessions are signed tokens
+valid **30 days** with sliding refresh, so restarts/redeploys do not log
+staff out during work. Set a long random **`SPICE_SECRET`** env var on the
+host (Render: service → Environment → Add Environment Variable →
+`SPICE_SECRET`; Railway: Variables) and keep it unchanged — changing it
+logs everyone out once. Without it the app uses a public demo fallback and
+prints a warning. The device also remembers restaurant + last staff, so
+reopening goes straight to the PIN pad, and in-progress order carts are
+kept on the device across refreshes.
+
 **First run anywhere:** the database seeds itself (Spice Villa restaurant +
 staff). Immediately change all temporary logins/PINs (table above), set the
 restaurant location and UPI ID inside the app, and generate the Owner

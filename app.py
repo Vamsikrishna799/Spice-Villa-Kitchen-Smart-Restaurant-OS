@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Spice Villa's Kitchen — Smart Restaurant OS. FastAPI + SQLite + PWA frontend."""
-import csv, hashlib, hmac, io, os, re, secrets, sqlite3, threading, time
+import base64, csv, hashlib, hmac, io, json, os, re, secrets, sqlite3, threading, time
 from datetime import datetime, date, timedelta
 from pathlib import Path
 
@@ -12,6 +12,15 @@ from pydantic import BaseModel, Field
 
 BASE = Path(__file__).parent
 DB = os.environ.get("SPICE_DB", str(BASE / "spice_villa.db"))
+# Session signing secret. MUST be set (SPICE_SECRET env var) on real hosting so
+# signed sessions survive redeploys/restarts. The fallback only keeps local/demo
+# runs working; it is public in this repo, so never rely on it in production.
+SPICE_SECRET = os.environ.get("SPICE_SECRET", "")
+if not SPICE_SECRET:
+    print("WARNING: SPICE_SECRET not set — using demo fallback secret. "
+          "Set SPICE_SECRET in hosting env vars for production.", flush=True)
+    SPICE_SECRET = "spice-villa-demo-fallback-secret-change-me"
+SESSION_DAYS = 30
 Path(DB).parent.mkdir(parents=True, exist_ok=True)  # e.g. /data volume on hosting
 app = FastAPI(title="Spice Villa's Kitchen", docs_url=None, redoc_url=None, openapi_url=None)
 
@@ -35,6 +44,19 @@ async def security_middleware(req, call_next):
         "base-uri 'self'; form-action 'self'")
     if req.url.path.startswith("/api/"):
         resp.headers["Cache-Control"] = "no-store"
+        # Sliding session refresh: if the signed token is >1 day old, hand back
+        # a fresh 30-day token so active staff never hit expiry mid-work.
+        try:
+            tok = (req.headers.get("authorization") or "").replace("Bearer ", "")
+            payload = parse_token(tok) if tok else None
+            if payload and resp.status_code < 400 and \
+                    int(time.time()) - int(payload.get("iat", 0)) > 86400:
+                resp.headers["X-New-Token"] = make_token(
+                    payload["kind"], owner_id=payload.get("owner_id"),
+                    staff_id=payload.get("staff_id"), rid=payload.get("rid"),
+                    ver=payload.get("ver", 0))
+        except Exception:
+            pass
     return resp
 
 @app.exception_handler(Exception)
@@ -119,12 +141,12 @@ def next_counter(c, rid, kind):
 
 # ---------- schema + seed ----------
 SCHEMA = """
-CREATE TABLE IF NOT EXISTS owners(id INTEGER PRIMARY KEY, username TEXT UNIQUE, pass_hash TEXT, must_change INT DEFAULT 1, recovery_hash TEXT DEFAULT '');
+CREATE TABLE IF NOT EXISTS owners(id INTEGER PRIMARY KEY, username TEXT UNIQUE, pass_hash TEXT, must_change INT DEFAULT 1, recovery_hash TEXT DEFAULT '', token_version INT DEFAULT 0);
 CREATE TABLE IF NOT EXISTS restaurants(id INTEGER PRIMARY KEY, code TEXT UNIQUE, name TEXT, passcode_hash TEXT,
   location TEXT DEFAULT '', phone TEXT DEFAULT '', upi_id TEXT DEFAULT '', gst_percent REAL DEFAULT 5,
   online_on INT DEFAULT 1, active INT DEFAULT 1, created TEXT);
 CREATE TABLE IF NOT EXISTS staff(id INTEGER PRIMARY KEY, restaurant_id INT, name TEXT, role TEXT, shift TEXT,
-  pin_hash TEXT, must_change INT DEFAULT 1, failed INT DEFAULT 0, locked_until TEXT, active INT DEFAULT 1);
+  pin_hash TEXT, must_change INT DEFAULT 1, failed INT DEFAULT 0, locked_until TEXT, active INT DEFAULT 1, token_version INT DEFAULT 0);
 CREATE TABLE IF NOT EXISTS menu_items(id INTEGER PRIMARY KEY, restaurant_id INT, name TEXT, category TEXT,
   price REAL, veg INT DEFAULT 1, available INT DEFAULT 1, stock INT DEFAULT 50);
 CREATE TABLE IF NOT EXISTS tables_(id INTEGER PRIMARY KEY, restaurant_id INT, name TEXT, seats INT DEFAULT 4, status TEXT DEFAULT 'free');
@@ -151,6 +173,7 @@ CREATE TABLE IF NOT EXISTS sessions(token TEXT PRIMARY KEY, kind TEXT, owner_id 
   restaurant_id INT, expires TEXT);
 CREATE TABLE IF NOT EXISTS customer_flags(restaurant_id INT, phone TEXT, no_shows INT DEFAULT 0,
   blocked INT DEFAULT 0, updated TEXT, PRIMARY KEY(restaurant_id, phone));
+CREATE TABLE IF NOT EXISTS revoked_tokens(jti TEXT PRIMARY KEY, expires TEXT);
 """
 
 MENU = [
@@ -175,6 +198,11 @@ def seed():
     cols = [r[1] for r in c.execute("PRAGMA table_info(owners)")]
     if "recovery_hash" not in cols:
         c.execute("ALTER TABLE owners ADD COLUMN recovery_hash TEXT DEFAULT ''")
+    if "token_version" not in cols:
+        c.execute("ALTER TABLE owners ADD COLUMN token_version INT DEFAULT 0")
+    scols = [r[1] for r in c.execute("PRAGMA table_info(staff)")]
+    if "token_version" not in scols:
+        c.execute("ALTER TABLE staff ADD COLUMN token_version INT DEFAULT 0")
     if not c.execute("SELECT id FROM owners").fetchone():
         c.execute("INSERT INTO owners(username,pass_hash) VALUES('owner',?)", (hash_secret("owner123"),))
     if not c.execute("SELECT id FROM restaurants").fetchone():
@@ -196,16 +224,59 @@ def seed():
 seed()
 
 # ---------- auth ----------
+# Stateless signed session tokens (HMAC-SHA256). Sessions survive server
+# restarts and redeploys (incl. Render free wiping the SQLite DB) as long as
+# SPICE_SECRET stays the same. Staff/owner row + token_version are still
+# checked in the DB on every request, so deactivation / PIN reset / logout
+# (jti denylist) invalidate tokens immediately where the DB persists.
+def _b64e(b): return base64.urlsafe_b64encode(b).rstrip(b"=").decode()
+def _b64d(t): return base64.urlsafe_b64decode(t + "=" * (-len(t) % 4))
+
+def make_token(kind, owner_id=None, staff_id=None, rid=None, ver=0):
+    payload = {"kind": kind, "owner_id": owner_id, "staff_id": staff_id,
+               "rid": rid, "ver": int(ver or 0), "jti": secrets.token_hex(12),
+               "iat": int(time.time()),
+               "exp": int(time.time()) + SESSION_DAYS * 86400}
+    body = _b64e(json.dumps(payload, separators=(",", ":")).encode())
+    sig = _b64e(hmac.new(SPICE_SECRET.encode(), body.encode(), hashlib.sha256).digest())
+    return f"v1.{body}.{sig}"
+
+def parse_token(tok):
+    try:
+        ver, body, sig = tok.split(".")
+        if ver != "v1": return None
+        expect = _b64e(hmac.new(SPICE_SECRET.encode(), body.encode(), hashlib.sha256).digest())
+        if not hmac.compare_digest(sig, expect): return None
+        payload = json.loads(_b64d(body))
+        if int(payload.get("exp", 0)) < int(time.time()): return None
+        return payload
+    except Exception:
+        return None
+
 def make_session(c, kind, owner_id=None, staff_id=None, rid=None):
-    tok = secrets.token_urlsafe(32)
-    exp = (datetime.now() + timedelta(days=3)).isoformat(timespec="seconds")
-    c.execute("INSERT INTO sessions VALUES(?,?,?,?,?,?)", (tok, kind, owner_id, staff_id, rid, exp))
-    return tok
+    ver = 0
+    if kind == "staff" and staff_id:
+        r = one(c.execute("SELECT token_version FROM staff WHERE id=?", (staff_id,)))
+        ver = (r or {}).get("token_version") or 0
+    elif kind == "owner" and owner_id:
+        r = one(c.execute("SELECT token_version FROM owners WHERE id=?", (owner_id,)))
+        ver = (r or {}).get("token_version") or 0
+    return make_token(kind, owner_id=owner_id, staff_id=staff_id, rid=rid, ver=ver)
 
 def auth(req: Request):
     tok = (req.headers.get("authorization") or "").replace("Bearer ", "")
     if not tok: raise HTTPException(401, "Please sign in")
-    c = db(); s = one(c.execute("SELECT * FROM sessions WHERE token=?", (tok,)))
+    c = db()
+    payload = parse_token(tok)
+    if payload:
+        if one(c.execute("SELECT jti FROM revoked_tokens WHERE jti=?", (payload.get("jti", ""),))):
+            c.close(); raise HTTPException(401, "Session expired, sign in again")
+        s = {"kind": payload["kind"], "owner_id": payload.get("owner_id"),
+             "staff_id": payload.get("staff_id"), "restaurant_id": payload.get("rid"),
+             "ver": payload.get("ver", 0), "jti": payload.get("jti"), "_c": c}
+        return s
+    # Legacy DB session tokens (pre-signed-token deploys) still honoured.
+    s = one(c.execute("SELECT * FROM sessions WHERE token=?", (tok,)))
     if not s or s["expires"] < now():
         c.close(); raise HTTPException(401, "Session expired, sign in again")
     s["_c"] = c; return s
@@ -215,11 +286,20 @@ def staff_auth(req: Request):
     if s["kind"] != "staff": s["_c"].close(); raise HTTPException(403, "Staff sign-in needed")
     st = one(s["_c"].execute("SELECT * FROM staff WHERE id=? AND active=1", (s["staff_id"],)))
     if not st: s["_c"].close(); raise HTTPException(403, "Staff account inactive")
+    if int(st.get("token_version") or 0) != int(s.get("ver") or 0):
+        s["_c"].close(); raise HTTPException(401, "Session expired, sign in again")
+    if s.get("restaurant_id") and int(s["restaurant_id"]) != int(st["restaurant_id"]):
+        s["_c"].close(); raise HTTPException(403, "Staff account inactive")
     s["staff"] = st; s["rid"] = st["restaurant_id"]; return s
 
 def owner_auth(req: Request):
     s = auth(req)
     if s["kind"] != "owner": s["_c"].close(); raise HTTPException(403, "Owner sign-in needed")
+    o = one(s["_c"].execute("SELECT * FROM owners WHERE id=?", (s["owner_id"],)))
+    if not o: s["_c"].close(); raise HTTPException(403, "Owner sign-in needed")
+    if int(o.get("token_version") or 0) != int(s.get("ver") or 0):
+        s["_c"].close(); raise HTTPException(401, "Session expired, sign in again")
+    s["owner"] = o
     return s
 
 AMOUNT_ROLES = ("Admin", "Cashier")
@@ -363,8 +443,10 @@ def owner_password(body: OwnerPass, req: Request):
     o = one(c.execute("SELECT * FROM owners WHERE id=?", (s["owner_id"],)))
     if not verify(body.current, o["pass_hash"]): c.close(); raise HTTPException(401, "Current password is wrong")
     if len(body.new) < 6: c.close(); raise HTTPException(400, "New password must be at least 6 characters")
-    c.execute("UPDATE owners SET pass_hash=?, must_change=0 WHERE id=?", (hash_secret(body.new), o["id"]))
-    c.commit(); c.close(); return {"ok": True}
+    c.execute("UPDATE owners SET pass_hash=?, must_change=0, token_version=COALESCE(token_version,0)+1 WHERE id=?",
+              (hash_secret(body.new), o["id"]))
+    tok = make_session(c, "owner", owner_id=o["id"])
+    c.commit(); c.close(); return {"ok": True, "token": tok}
 
 @app.post("/api/owner/recovery-code")
 def owner_recovery_code(req: Request):
@@ -391,7 +473,7 @@ def owner_recover(body: OwnerRecover, req: Request):
         c.close(); raise HTTPException(400, "New password must be at least 6 characters")
     c.execute("UPDATE owners SET pass_hash=?, recovery_hash='', must_change=0 WHERE id=?",
               (hash_secret(body.new_password), o["id"]))
-    c.execute("DELETE FROM sessions WHERE kind='owner' AND owner_id=?", (o["id"],))
+    c.execute("UPDATE owners SET token_version=COALESCE(token_version,0)+1 WHERE id=?", (o["id"],))
     c.commit(); c.close()
     return {"ok": True, "note": "Password reset. Sign in and generate a new recovery code."}
 
@@ -413,7 +495,7 @@ def owner_reset_pin(rid: int, sid: int, body: PinResetIn, req: Request):
         c.close(); raise HTTPException(400, "PIN must be exactly 4 digits")
     c.execute("UPDATE staff SET pin_hash=?, must_change=1, failed=0, locked_until=NULL WHERE id=?",
               (hash_secret(pin), sid))
-    c.execute("DELETE FROM sessions WHERE kind='staff' AND staff_id=?", (sid,))
+    c.execute("UPDATE staff SET token_version=COALESCE(token_version,0)+1 WHERE id=?", (sid,))
     audit(c, rid, "owner", f"PIN reset by owner for {st['name']} ({st['role']})")
     c.commit(); c.close()
     return {"ok": True, "staff": st["name"], "temporary_pin": pin,
@@ -508,14 +590,42 @@ def change_pin(body: PinChange, req: Request):
     if not verify(body.current, st["pin_hash"]): c.close(); raise HTTPException(401, "Current PIN is wrong")
     if not (body.new.isdigit() and len(body.new) == 4):
         c.close(); raise HTTPException(400, "New PIN must be exactly 4 digits")
-    c.execute("UPDATE staff SET pin_hash=?, must_change=0 WHERE id=?", (hash_secret(body.new), st["id"]))
-    c.commit(); c.close(); return {"ok": True}
+    c.execute("UPDATE staff SET pin_hash=?, must_change=0, token_version=COALESCE(token_version,0)+1 WHERE id=?",
+              (hash_secret(body.new), st["id"]))
+    tok = make_session(c, "staff", staff_id=st["id"], rid=st["restaurant_id"])
+    c.commit(); c.close(); return {"ok": True, "token": tok}
 
 @app.post("/api/logout")
 def logout(req: Request):
     tok = (req.headers.get("authorization") or "").replace("Bearer ", "")
-    c = db(); c.execute("DELETE FROM sessions WHERE token=?", (tok,)); c.commit(); c.close()
+    c = db()
+    payload = parse_token(tok)
+    if payload and payload.get("jti"):
+        exp = datetime.fromtimestamp(int(payload["exp"])).isoformat(timespec="seconds")
+        c.execute("INSERT OR IGNORE INTO revoked_tokens(jti,expires) VALUES(?,?)",
+                  (payload["jti"], exp))
+    c.execute("DELETE FROM sessions WHERE token=?", (tok,))
+    c.execute("DELETE FROM revoked_tokens WHERE expires < ?", (now(),))
+    c.commit(); c.close()
     return {"ok": True}
+
+@app.get("/api/session")
+def session_info(req: Request):
+    """Validate current token (staff or owner) and return a fresh 30-day one."""
+    s = auth(req); c = s["_c"]
+    if s["kind"] == "staff":
+        s = staff_auth(req)
+        tok = make_session(c, "staff", staff_id=s["staff"]["id"], rid=s["rid"])
+        st = s["staff"]
+        r = one(c.execute("SELECT * FROM restaurants WHERE id=?", (s["rid"],)))
+        out = {"ok": True, "token": tok,
+               "staff": {k: st[k] for k in ("id", "name", "role", "shift")},
+               "restaurant": pub_restaurant(r) if r else None,
+               "must_change": bool(st["must_change"])}
+    else:
+        s = owner_auth(req)
+        out = {"ok": True, "token": make_session(c, "owner", owner_id=s["owner_id"])}
+    c.close(); return out
 
 # ---------- dashboard / menu / tables ----------
 @app.get("/api/dashboard")
@@ -874,7 +984,7 @@ def edit_staff(sid: int, body: StaffIn, req: Request):
             c.close(); raise HTTPException(400, "PIN must be exactly 4 digits")
         c.execute("UPDATE staff SET pin_hash=?, must_change=1, failed=0, locked_until=NULL WHERE id=?",
                   (hash_secret(body.pin), sid))
-        c.execute("DELETE FROM sessions WHERE kind='staff' AND staff_id=?", (sid,))
+        c.execute("UPDATE staff SET token_version=COALESCE(token_version,0)+1 WHERE id=?", (sid,))
         audit(c, s["rid"], s["staff"]["name"], f"PIN reset for {st['name']} ({st['role']})")
     c.commit(); c.close(); return {"ok": True}
 
