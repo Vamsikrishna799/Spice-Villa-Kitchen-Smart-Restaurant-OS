@@ -25,16 +25,65 @@ const POST = (p, body) => api(p, {method: "POST", body});
 const PUT = (p, body) => api(p, {method: "PUT", body});
 const DEL = p => api(p, {method: "DELETE"});
 function errBox(e) { return `<div class="error-box">${esc(e.message || e)}</div>`; }
+/* Indian mobile validation (mirrors backend): 10 digits, starts 6-9, no fake patterns.
+   Returns normalized number, or null after toasting the reason. Empty allowed if !required. */
+function validPhone(raw, required = true) {
+  let d = String(raw || "").replace(/\D/g, "");
+  if (!d) { if (required) toast("Enter a valid 10-digit mobile number"); return required ? null : ""; }
+  if (d.length === 12 && d.startsWith("91")) d = d.slice(2);
+  else if (d.length === 11 && d.startsWith("0")) d = d.slice(1);
+  if (d.length !== 10) { toast("Phone number must be exactly 10 digits"); return null; }
+  if (!"6789".includes(d[0])) { toast("Enter a valid Indian mobile number (starts with 6, 7, 8 or 9)"); return null; }
+  if (new Set(d).size <= 2 || ["1234567890","9876543210","0123456789"].includes(d)) {
+    toast("That phone number looks fake. Enter your real mobile number so we can call to confirm."); return null;
+  }
+  return d;
+}
+/* ---- back navigation: in-app stack + browser history ---- */
+let navStack = []; // [{kind:'screen',screen}|{kind:'order',id}|{kind:'landing'}|{kind:'staff'}|{kind:'pin',staffId}]
+let navSuppress = false;
+function navPush(entry) {
+  if (navSuppress) return;
+  const top = navStack[navStack.length - 1];
+  if (top && JSON.stringify(top) === JSON.stringify(entry)) return;
+  navStack.push(entry);
+  try { history.pushState({sv: entry}, "", location.pathname + location.search); } catch {}
+}
+function renderNav(entry) {
+  navSuppress = true;
+  try {
+    if (!entry) { if (S && S.token) appShell("dashboard"); else landing(); return; }
+    if (entry.kind === "screen") appShell(entry.screen);
+    else if (entry.kind === "order") { if (!$("#screen")) appShell("orders"); orderDetail(entry.id); }
+    else if (entry.kind === "staff" && window._lastStaff)
+      staffSelect(window._lastStaff.code, window._lastStaff.restaurant, window._lastStaff.staff);
+    else if (entry.kind === "pin" && window._lastStaff) pinPadById(entry.staffId);
+    else landing(window._lastStaff ? window._lastStaff.code : "");
+  } finally { navSuppress = false; }
+}
+function goBack() {
+  if (navStack.length > 1) {
+    navStack.pop();
+    renderNav(navStack[navStack.length - 1]);
+    try { history.pushState({sv: navStack[navStack.length - 1]}, "", location.pathname + location.search); } catch {}
+  } else if (S && S.token) { navStack = [{kind: "screen", screen: "dashboard"}]; renderNav(navStack[0]); }
+  else landing();
+}
+function backBtn(label = "Back") {
+  return `<button class="btn ghost small back-btn" onclick="goBack()">← ${label}</button>`;
+}
 function loading(el) { el.innerHTML = `<div class="skeleton">Loading…</div>`; }
 function modal(html) {
   $("#modal-root").innerHTML = `<div class="modal-back" onclick="if(event.target===this)closeModal()">
-    <div class="modal">${html}</div></div>`;
+    <div class="modal"><button class="modal-x" title="Close" onclick="closeModal()">✕</button>${html}</div></div>`;
 }
 function closeModal() { $("#modal-root").innerHTML = ""; }
 function statusBadge(st) {
   const map = {new:"warn",preparing:"warn",ready:"ok",served:"ok",billed:"warn",paid:"ok",
-    cancelled:"bad",pending:"warn",done:"grey",booked:"ok",seated:"ok","no-show":"bad",free:"ok",occupied:"warn"};
-  return `<span class="badge ${map[st] || "grey"}">${esc(st)}</span>`;
+    cancelled:"bad",pending:"warn",done:"grey",booked:"ok",seated:"ok","no-show":"bad",free:"ok",occupied:"warn",
+    pending_confirmation:"warn",rejected:"bad",no_show:"bad"};
+  const label = {pending_confirmation:"Pending confirmation",no_show:"No-show"}[st] || st;
+  return `<span class="badge ${map[st] || "grey"}">${esc(label)}</span>`;
 }
 
 /* ---------- inline SVG icons (stroke style) ---------- */
@@ -91,10 +140,18 @@ function route() {
   if (S && S.token) return appShell("dashboard");
   landing();
 }
-window.addEventListener("popstate", route);
+window.addEventListener("popstate", e => {
+  const entry = e.state && e.state.sv;
+  if (entry) {
+    const i = navStack.map(x => JSON.stringify(x)).lastIndexOf(JSON.stringify(entry));
+    if (i >= 0) navStack = navStack.slice(0, i + 1); else navStack.push(entry);
+    renderNav(entry);
+  } else route();
+});
 
 /* ================= landing / staff login ================= */
 function landing(prefillCode = "") {
+  navPush({kind: "landing"});
   $("#app").innerHTML = `
   <div class="auth-wrap"><div class="auth-card">
     <div class="logo-badge" style="margin:0 auto .9rem">SV</div>
@@ -142,7 +199,9 @@ function staffSelect(code, restaurant, staff) {
         <div class="avatar">${initials(s.name)}</div><b>${esc(s.name)}</b>
         <div class="small muted">${esc(s.role)} · ${esc(s.shift)} shift</div></div>`).join("")}
     </div>
-    <button class="btn ghost" onclick="landing('${esc(code)}')">← Different restaurant</button>
+    <div class="row" style="justify-content:center">
+      <button class="btn ghost" onclick="goBack()">← Back</button>
+      <button class="btn ghost" onclick="landing('${esc(code)}')">Different restaurant</button></div>
   </div></div>`;
 }
 let pinBuf = "";
@@ -153,8 +212,10 @@ function pinPadById(id) {
 }
 function pinPad(code, restaurant, staff) {
   pinBuf = "";
+  navPush({kind: "pin", staffId: staff.id});
   $("#app").innerHTML = `
   <div class="auth-wrap"><div class="auth-card">
+    <div style="text-align:left">${backBtn("Back to profiles")}</div>
     <div style="text-align:center">
       <div class="avatar lg">${initials(staff.name)}</div><b>${esc(staff.name)}</b>
       <div class="small muted">${esc(staff.role)} · ${esc(staff.shift)} shift</div></div>
@@ -179,6 +240,7 @@ async function openRestaurantBack(code) {
 const _origStaffSelect = staffSelect;
 staffSelect = function(code, restaurant, staff) {
   window._lastStaff = {code, restaurant, staff};
+  navPush({kind: "staff"});
   _origStaffSelect(code, restaurant, staff);
 };
 async function pinKey(k) {
@@ -207,7 +269,7 @@ function changePinModal(forced = false) {
     <label>Current PIN</label><input id="cp-cur" inputmode="numeric" maxlength="4" type="password">
     <label>New PIN (4 digits)</label><input id="cp-new" inputmode="numeric" maxlength="4" type="password">
     <div class="row"><button class="btn" onclick="doChangePin()">Save PIN</button>
-    ${forced ? "" : '<button class="btn ghost" onclick="closeModal()">Cancel</button>'}</div>`);
+    <button class="btn ghost" onclick="closeModal()">${forced ? "Later" : "Cancel"}</button></div>`);
 }
 async function doChangePin() {
   try {
@@ -217,7 +279,7 @@ async function doChangePin() {
 }
 async function logout() {
   try { await POST("/api/logout", {}); } catch {}
-  S = null; localStorage.removeItem("sv_session"); landing();
+  S = null; localStorage.removeItem("sv_session"); navStack = []; landing();
 }
 
 /* ================= app shell ================= */
@@ -238,6 +300,7 @@ const NAV = [
 let currentScreen = "dashboard";
 function appShell(screen) {
   currentScreen = screen;
+  navPush({kind: "screen", screen});
   const role = S.staff.role;
   const nav = NAV.filter(n => n[3].includes(role));
   $("#app").innerHTML = `<div class="shell">
@@ -251,9 +314,11 @@ function appShell(screen) {
       <button class="nav-item" onclick="logout()">${icon("lock")} Lock / Sign out</button>
     </aside>
     <main class="main">
-      <div class="topbar"><div class="who"><div class="avatar">${initials(S.staff.name)}</div>
+      <div class="topbar"><div class="row">
+        ${screen !== "dashboard" ? backBtn() : ""}
+        <div class="who"><div class="avatar">${initials(S.staff.name)}</div>
         <div><b>${esc(S.staff.name)}</b><div class="muted small">${esc(role)} · ${esc(S.restaurant.name)}</div></div></div>
-        <div class="row">
+        </div><div class="row">
           <button class="icon-btn" title="Notifications" onclick="showNotifications()">${icon("bell")}</button>
           <button class="btn ghost small" onclick="logout()">${icon("lock")} Lock</button>
         </div></div>
@@ -289,6 +354,8 @@ async function scrDashboard(el) {
   const cards = [];
   if (d.today_amount !== undefined)
     cards.push(["wallet", "Today's amount", inr(d.today_amount), `${d.today_orders} orders today`]);
+  if (d.pending_confirmation)
+    cards.push(["bell", "Pending confirmation", d.pending_confirmation, "online orders to confirm"]);
   cards.push(["orders", "Active orders", d.active_orders, "not yet paid"]);
   cards.push(["kitchen", "Kitchen pending", d.kitchen_pending, "tickets"]);
   cards.push(["tables", "Tables free", d.tables_free, "ready for guests"]);
@@ -304,7 +371,9 @@ async function scrDashboard(el) {
              onchange="toggleOnline(this.checked)"><span class="track"></span></label>`
         : statusBadge(d.online_on ? "ready" : "cancelled").replace(/ready|cancelled/, d.online_on ? "ON" : "OFF")}
     </div>
-    <div class="grid c2">${cards.map(c => `<div class="card stat"><div class="stat-ic">${icon(c[0])}</div>
+    <div class="grid c2">${cards.map(c => `<div class="card stat ${c[1] === "Pending confirmation" ? "clickable" : ""}"
+      ${c[1] === "Pending confirmation" ? `onclick="orderFilter='pending_confirmation';appShell('orders')"` : ""}>
+      <div class="stat-ic">${icon(c[0])}</div>
       <div class="lbl">${c[1]}</div><div class="num">${c[2]}</div><div class="small muted">${c[3]}</div></div>`).join("")}</div>
     <div class="row">
       ${["Admin","Manager","Cashier","Waiter"].includes(S.staff.role)
@@ -327,12 +396,12 @@ async function toggleOnline(on) {
 let orderFilter = "";
 async function scrOrders(el) {
   const orders = await GET("/api/orders" + (orderFilter ? `?status=${orderFilter}` : ""));
-  const filters = ["", "new", "preparing", "ready", "served", "billed", "paid"];
+  const filters = ["", "pending_confirmation", "new", "preparing", "ready", "served", "billed", "paid"];
   el.innerHTML = `<div class="spread"><h1>${S.staff.role === "Waiter" ? "My Orders" : "Orders"}</h1>
     <button class="btn small" onclick="appShell('neworder')">${icon("plus")} New</button></div>
     <div class="chips">${filters.map(f =>
       `<button class="chip ${orderFilter === f ? "active" : ""}"
-        onclick="orderFilter='${f}';appShell('orders')">${f || "All"}</button>`).join("")}</div>
+        onclick="orderFilter='${f}';appShell('orders')">${f === "pending_confirmation" ? "Pending confirmation" : f || "All"}</button>`).join("")}</div>
     ${orders.length ? orders.map(o => `
       <div class="card clickable" onclick="orderDetail(${o.id})">
         <div class="spread"><span class="order-code">${esc(o.code)}</span>${statusBadge(o.status)}</div>
@@ -340,6 +409,11 @@ async function scrOrders(el) {
           ${o.customer_name ? " · " + esc(o.customer_name) : ""}${o.waiter_name ? " · " + esc(o.waiter_name) : ""}
           · ${esc(o.created.slice(11, 16))}</div>
         <div class="small">${o.items.map(i => `${i.qty}× ${esc(i.name)}`).join(", ")}</div>
+        ${o.status === "pending_confirmation" ? `<div class="small" style="color:var(--warn);margin-top:.35rem">
+          Online order — call/WhatsApp customer to confirm before kitchen starts. Tap to open.</div>` : ""}
+        ${o.customer_history && (o.customer_history.no_shows || o.customer_history.blocked)
+          ? `<div class="small" style="color:var(--bad);margin-top:.35rem">⚠ Customer history:
+             ${o.customer_history.no_shows} no-show(s)${o.customer_history.blocked ? " · blocked from online ordering" : ""}</div>` : ""}
         ${o.total !== undefined ? `<div class="spread" style="margin-top:.4rem">
           <span>Total <b>${inr(o.total)}</b></span>
           <span class="${o.balance > 0 ? "" : "muted"}">Balance <b>${inr(o.balance)}</b></span></div>` : ""}
@@ -402,7 +476,7 @@ async function scrNewOrder(el) {
       <option value="">— Unassigned —</option>
       ${waiters.map(w => `<option value="${w.id}">${esc(w.name)} (${esc(w.shift)})</option>`).join("")}</select>` : ""}
     <label>Customer name (optional)</label><input id="no-name" placeholder="Guest name">
-    <label>Phone (optional)</label><input id="no-phone" inputmode="tel" placeholder="Phone">
+    <label>Phone (optional)</label><input id="no-phone" inputmode="tel" maxlength="15" placeholder="10-digit mobile">
     </div>
     <div class="card"><h2>Menu</h2>${menuPickerHTML()}</div>
     <div class="card spread cart-bar">
@@ -416,11 +490,13 @@ async function submitOrder() {
   const type = $("#no-type").value;
   const tableId = type === "dinein" && $("#no-table").value ? Number($("#no-table").value) : null;
   if (type === "dinein" && !tableId) return toast("Select a table for dine-in");
+  const phone = validPhone($("#no-phone").value, false);
+  if (phone === null) return;
   const btn = $("#no-submit"); btn.disabled = true; btn.innerHTML = '<span class="spinner"></span> Sending…';
   try {
     const o = await POST("/api/orders", {type, table_id: tableId,
       waiter_id: $("#no-waiter") && $("#no-waiter").value ? Number($("#no-waiter").value) : null,
-      customer_name: $("#no-name").value, phone: $("#no-phone").value, items});
+      customer_name: $("#no-name").value, phone, items});
     toast(`Order ${o.code} sent to kitchen ✓`);
     orderDetail(o.id);
   } catch (e) { toast(e.message); btn.disabled = false; btn.textContent = "Send to Kitchen ➜"; }
@@ -428,12 +504,13 @@ async function submitOrder() {
 
 /* ---- order detail / billing ---- */
 async function orderDetail(oid) {
-  const el = $("#screen"); loading(el);
+  navPush({kind: "order", id: oid});
+  const el = $("#screen"); if (!el) return appShell("orders"); loading(el);
   try {
     const o = await GET(`/api/orders/${oid}`);
     const role = S.staff.role, canBill = ["Admin", "Cashier"].includes(role);
     el.innerHTML = `
-    <button class="btn ghost small" onclick="appShell('orders')">← Orders</button>
+    ${backBtn("Back")} <button class="btn ghost small" onclick="appShell('orders')">All orders</button>
     <div class="spread" style="margin-top:.6rem"><h1>${esc(o.code)}</h1>${statusBadge(o.status)}</div>
     <p class="muted">Token ${o.token} · ${esc(o.type)}${o.table_name ? " · Table " + esc(o.table_name) : ""}
       ${o.customer_name ? " · " + esc(o.customer_name) : ""}${o.phone ? " · " + esc(o.phone) : ""}
@@ -450,22 +527,46 @@ async function orderDetail(oid) {
         <div class="menu-item"><span class="muted">Paid</span><span>${inr(o.paid)}</span></div>
         <div class="menu-item"><b>Balance due</b><b style="color:${o.balance > 0 ? "var(--bad)" : "var(--ok)"}">${inr(o.balance)}</b></div>` : ""}
     </div>
+    ${o.status === "pending_confirmation" ? `<div class="card" style="border-color:var(--warn)">
+      <h2>Pending confirmation</h2>
+      <p class="muted">Online order. Kitchen has <b>not</b> started. Call or WhatsApp the customer
+        to confirm the order and number first — this stops fake orders and no-shows.</p>
+      ${o.confirm_phone ? `<div class="row">
+        <a class="btn secondary" href="tel:+91${o.confirm_phone}">Call ${o.confirm_phone}</a>
+        <a class="btn secondary" target="_blank" rel="noopener"
+           href="https://wa.me/91${o.confirm_phone}?text=${encodeURIComponent("Hello " + (o.customer_name || "") + ", this is " + S.restaurant.name + ". Confirming your order " + o.code + " (Token " + o.token + "). Please reply YES to confirm.")}">WhatsApp</a>
+      </div>` : ""}
+      ${["Admin","Manager","Cashier"].includes(role) ? `<div class="row" style="margin-top:.8rem">
+        <button class="btn ok" onclick="confirmOrder(${o.id})">✓ Customer confirmed — send to kitchen</button>
+        <button class="btn danger" onclick="if(confirm('Reject this order? Kitchen will not cook it.'))rejectOrder(${o.id})">Reject</button>
+        <button class="btn ghost" onclick="if(confirm('Mark as no-show?'))noShowOrder(${o.id})">No-show</button>
+      </div>` : ""}
+    </div>` : ""}
+    ${o.customer_history && ["Admin","Cashier"].includes(role) ? `<div class="card"><h2>Customer history</h2>
+      <div class="small">${o.customer_history.total_orders} order(s) · ${o.customer_history.paid_orders} paid ·
+        ${o.customer_history.no_shows} no-show(s) · ${o.customer_history.rejected} rejected
+        ${o.customer_history.blocked ? ' · <b style="color:var(--bad)">blocked from online ordering</b>' : ""}</div>
+      ${o.customer_history.no_shows ? `<p class="small" style="color:var(--warn)">⚠ This customer has not shown up before — confirm carefully.</p>` : ""}
+    </div>` : ""}
     ${o.payments && o.payments.length ? `<div class="card"><h2>Payments received</h2>
       ${o.payments.map(p => `<div class="menu-item"><span><b>${inr(p.amount)}</b>
         · ${esc(p.method.toUpperCase())} · by ${esc(p.by_staff || "—")}</span>
         <span class="small muted">${esc(p.created.replace("T", " "))}</span></div>`).join("")}
     </div>` : ""}
     <div class="row">
-      ${o.status !== "paid" && o.status !== "cancelled" ? `
+      ${o.status !== "paid" && o.status !== "cancelled" && o.status !== "pending_confirmation"
+          && o.status !== "rejected" && o.status !== "no_show" ? `
         <button class="btn secondary" onclick="addItemsModal(${o.id})">Add items</button>
         <button class="btn secondary" onclick="setOrderStatus(${o.id},'served')">Served</button>
         ${["Admin","Manager","Cashier"].includes(role)
           ? `<button class="btn secondary" onclick="assignModal(${o.id})">Assign waiter</button>` : ""}
         ${["Admin","Manager"].includes(role)
           ? `<button class="btn danger" onclick="if(confirm('Cancel this order?'))setOrderStatus(${o.id},'cancelled')">Cancel order</button>` : ""}
+        ${String(o.type).startsWith("online") && ["Admin","Manager","Cashier"].includes(role)
+          ? `<button class="btn ghost" onclick="if(confirm('Customer did not come? Mark no-show. Repeat no-shows get blocked from online ordering.'))noShowOrder(${o.id})">Mark no-show</button>` : ""}
       ` : ""}
     </div>
-    ${canBill && o.status !== "paid" && o.status !== "cancelled" ? `
+    ${canBill && !["paid","cancelled","pending_confirmation","rejected","no_show"].includes(o.status) ? `
     <div class="card bill-panel" style="margin-top:1rem"><h2>Billing & Payment</h2>
       <div class="row">
         <div style="flex:1;min-width:150px"><label>Discount %</label>
@@ -492,6 +593,24 @@ async function orderDetail(oid) {
     </div>` : ""}
     <div id="print-area"></div>`;
   } catch (e) { el.innerHTML = errBox(e); }
+}
+async function confirmOrder(oid) {
+  try { await POST(`/api/orders/${oid}/confirm`, {});
+    toast("Confirmed — sent to kitchen ✓"); orderDetail(oid);
+  } catch (e) { toast(e.message); }
+}
+async function rejectOrder(oid) {
+  try { await POST(`/api/orders/${oid}/reject`, {});
+    toast("Order rejected"); appShell("orders");
+  } catch (e) { toast(e.message); }
+}
+async function noShowOrder(oid) {
+  try {
+    const d = await POST(`/api/orders/${oid}/no-show`, {});
+    toast(d.blocked ? `No-show marked. This number is now blocked from online ordering (${d.no_shows} no-shows)`
+                    : "Marked as no-show");
+    appShell("orders");
+  } catch (e) { toast(e.message); }
 }
 async function setOrderStatus(oid, status) {
   try { await POST(`/api/orders/${oid}/status`, {status}); toast("Updated ✓"); orderDetail(oid); }
@@ -898,12 +1017,13 @@ async function payExportCsv() {
 async function scrSettings(el) {
   const s = await GET("/api/settings");
   const audit = await GET("/api/audit").catch(() => []);
+  const flagged = await GET("/api/customers/flagged").catch(() => []);
   el.innerHTML = `<h1>Settings</h1>
     <div class="card"><h2>Restaurant</h2><div id="set-err"></div>
       <label>Name</label><input id="set-name" value="${esc(s.name)}">
       <label>Location / address (shown to customers)</label>
       <input id="set-location" value="${esc(s.location)}" placeholder="Street, area, city">
-      <label>Phone</label><input id="set-phone" value="${esc(s.phone)}">
+      <label>Phone</label><input id="set-phone" inputmode="tel" maxlength="15" value="${esc(s.phone)}" placeholder="10-digit mobile">
       <label>Your UPI ID (scan & pay money goes directly to YOUR bank account)</label>
       <input id="set-upi" value="${esc(s.upi_id)}" placeholder="yourname@okhdfcbank">
       ${s.upi_id ? `<p class="small muted">✓ Customers pay to <b>${esc(s.name)}</b> · ${esc(s.upi_id)}. The app never holds your money.</p>`
@@ -921,16 +1041,31 @@ async function scrSettings(el) {
       QR display (counter tablet): <a href="/display/${S.code}" target="_blank">/display/${S.code}</a></p>
       <button class="btn secondary" onclick="changePinModal()">Change my PIN</button>
     </div>
+    <div class="card"><h2>Flagged customers (no-shows)</h2>
+      <p class="small muted">After 2 no-shows a number is blocked from online ordering. Unblock if the customer explains.</p>
+      ${flagged.length ? flagged.map(f => `<div class="menu-item">
+        <span><b>${esc(f.phone)}</b> <span class="small muted">${f.no_shows} no-show(s)
+        ${f.blocked ? '· <span class="badge bad">blocked</span>' : ""}</span></span>
+        ${f.blocked ? `<button class="btn secondary small" onclick="unblockCustomer('${esc(f.phone)}')">Unblock</button>` : ""}
+      </div>`).join("") : `<div class="empty">No flagged customers</div>`}
+    </div>
     <div class="card"><h2>Recent activity</h2>
       ${audit.length ? audit.slice(0, 30).map(a => `<div class="menu-item">
         <span>${esc(a.action)}</span><span class="small muted">${esc(a.actor)} · ${esc(a.created.slice(5, 16).replace("T", " "))}</span>
         </div>`).join("") : `<div class="empty">No activity yet</div>`}
     </div>`;
 }
+async function unblockCustomer(phone) {
+  if (!confirm(`Unblock ${phone} for online ordering?`)) return;
+  try { await POST("/api/customers/unblock", {phone}); toast("Unblocked ✓"); appShell("settings"); }
+  catch (e) { toast(e.message); }
+}
 async function saveSettings() {
+  const phone = validPhone($("#set-phone").value, false);
+  if (phone === null) return;
   try {
     await PUT("/api/settings", {name: $("#set-name").value, location: $("#set-location").value,
-      phone: $("#set-phone").value, upi_id: $("#set-upi").value.trim(),
+      phone, upi_id: $("#set-upi").value.trim(),
       gst_percent: Number($("#set-gst").value), online_on: $("#set-online").checked ? 1 : 0});
     S.restaurant.name = $("#set-name").value; S.restaurant.location = $("#set-location").value;
     localStorage.setItem("sv_session", JSON.stringify(S));
@@ -941,6 +1076,7 @@ async function saveSettings() {
 /* ================= public customer pages ================= */
 function publicShell(restaurant, inner) {
   return `<div class="main" style="max-width:780px">
+    <button class="btn ghost small back-btn" onclick="if(history.length>1)history.back();else location.href='/'">← Back</button>
     <div class="public-hero">
       <div class="logo-badge" style="margin:0 auto">SV</div>
       <h1>${esc(restaurant.name)}</h1>
@@ -966,13 +1102,14 @@ async function publicOrder(code) {
     el.innerHTML = publicShell(d.restaurant, `
       <div class="card"><h2>Order online</h2><div id="po-err"></div>
         <label>Your name</label><input id="po-name" placeholder="Name">
-        <label>Phone</label><input id="po-phone" inputmode="tel" placeholder="10-digit mobile">
+        <label>Phone (we call/WhatsApp to confirm)</label><input id="po-phone" inputmode="tel" maxlength="15" placeholder="10-digit mobile">
         <label>Pickup or delivery?</label>
         <select id="po-type" onchange="document.getElementById('po-addr-wrap').style.display=this.value==='delivery'?'block':'none'">
           <option value="pickup">Pickup</option><option value="delivery">Delivery</option></select>
         <div id="po-addr-wrap" style="display:none"><label>Delivery address</label>
           <textarea id="po-address" rows="2"></textarea></div>
-        <p class="small muted">Pay at counter / on delivery. Cash or UPI scan.</p>
+        <p class="small muted">We will call or WhatsApp you to confirm before cooking — please keep your phone reachable.
+        Pay at counter / on delivery after confirmation. Cash or UPI scan.</p>
       </div>
       <div class="card"><h2>Menu</h2>${menuPickerHTML()}</div>
       <div class="card spread cart-bar">
@@ -989,16 +1126,21 @@ async function publicOrder(code) {
 async function submitPublicOrder(code) {
   const items = cartItems();
   if (!items.length) return toast("Add at least one item");
+  if (!$("#po-name").value.trim()) return toast("Enter your name");
+  const phone = validPhone($("#po-phone").value);
+  if (phone === null) { $("#po-phone").focus(); return; }
   const btn = $("#po-submit"); btn.disabled = true; btn.innerHTML = '<span class="spinner"></span> Placing…';
   try {
     const d = await api(`/api/public/${code}/order`, {method: "POST", body: {
-      customer_name: $("#po-name").value, phone: $("#po-phone").value,
+      customer_name: $("#po-name").value, phone,
       type: $("#po-type").value, address: $("#po-address").value, items}}, "");
     $("#app").innerHTML = `<div class="auth-wrap"><div class="auth-card">
-      <div class="center" style="color:var(--gold)">${icon("check")}</div><h1>Order placed!</h1>
+      <div class="center" style="color:var(--gold)">${icon("check")}</div><h1>Order received!</h1>
       <p>Your token number</p><div class="token-big">#${d.token}</div>
       <p class="muted">${esc(d.code)} · Total ${inr(d.total)}<br>${esc(d.message)}</p>
-      <a class="btn" href="/order/${code}">Order more</a></div></div>`;
+      <div class="row" style="justify-content:center">
+        <a class="btn ghost" href="/book/${code}">← Book a table</a>
+        <a class="btn" href="/order/${code}">Order more</a></div></div></div>`;
   } catch (e) {
     $("#po-err").innerHTML = errBox(e);
     btn.disabled = false; btn.textContent = "Place order ➜";
@@ -1013,7 +1155,7 @@ async function publicBook(code) {
     el.innerHTML = publicShell(d.restaurant, `
       <div class="card"><h2>Book a table</h2><div id="pb-err"></div><div id="pb-ok"></div>
         <label>Your name</label><input id="pb-name">
-        <label>Phone</label><input id="pb-phone" inputmode="tel">
+        <label>Phone</label><input id="pb-phone" inputmode="tel" maxlength="15" placeholder="10-digit mobile">
         <div class="row">
           <div style="flex:1"><label>Date</label><input id="pb-date" type="date" min="${todayStr}" value="${todayStr}"></div>
           <div style="flex:1"><label>Time</label><input id="pb-time" type="time" value="19:30"></div>
@@ -1028,24 +1170,30 @@ async function publicBook(code) {
       <div class="card"><h2>Find / cancel my booking</h2>
         <label>Booking code</label><input id="pb-code" placeholder="RSV-XXXXXX" autocapitalize="characters">
         <label>Your phone number (for your privacy, both must match)</label>
-        <input id="pb-lookup-phone" inputmode="tel" placeholder="10-digit mobile">
+        <input id="pb-lookup-phone" inputmode="tel" maxlength="15" placeholder="10-digit mobile">
         <div class="row"><button class="btn secondary" onclick="lookupBooking('${code}')">Find booking</button></div>
         <div id="pb-lookup" style="margin-top:.8rem"></div>
       </div>
-      <p class="center"><a href="/order/${code}">Order online</a></p>`);
+      <div class="row" style="justify-content:center;margin-top:1rem">
+        <button class="btn ghost" onclick="if(history.length>1)history.back();else location.href='/order/${code}'">← Back</button>
+        <a class="btn secondary" href="/order/${code}">Order online</a></div>`);
   } catch (e) {
     el.innerHTML = `<div class="auth-wrap"><div class="auth-card">
       <div class="logo-badge" style="margin:0 auto .8rem">SV</div>${errBox(e)}</div></div>`;
   }
 }
 async function submitBooking(code) {
+  if (!$("#pb-name").value.trim()) return toast("Enter your name");
+  const phone = validPhone($("#pb-phone").value);
+  if (phone === null) { $("#pb-phone").focus(); return; }
   try {
     const d = await api(`/api/public/${code}/reserve`, {method: "POST", body: {
-      name: $("#pb-name").value, phone: $("#pb-phone").value, rdate: $("#pb-date").value,
+      name: $("#pb-name").value, phone, rdate: $("#pb-date").value,
       rtime: $("#pb-time").value, guests: Number($("#pb-guests").value),
       table_id: $("#pb-table").value ? Number($("#pb-table").value) : null}}, "");
     $("#pb-ok").innerHTML = `<div class="ok-box"> Booked! Table ${esc(d.table)} on ${esc(d.rdate)}
-      at ${esc(d.rtime)} for ${d.guests} guests.<br>Your booking code: <b>${esc(d.code)}</b> — save it.</div>`;
+      at ${esc(d.rtime)} for ${d.guests} guests.<br>Your booking code: <b>${esc(d.code)}</b> — save it.
+      <br><a href="/order/${code}">← Back to order page</a></div>`;
     $("#pb-err").innerHTML = "";
   } catch (e) { $("#pb-err").innerHTML = errBox(e); }
 }
@@ -1237,7 +1385,7 @@ function restaurantModal(r = null) {
       <input id="rm-code" placeholder="e.g. SPICE2" autocapitalize="characters">`}
     <label>Name</label><input id="rm-name" value="${r ? esc(r.name) : ""}">
     <label>Location / address</label><input id="rm-location" value="${r ? esc(r.location) : ""}">
-    <label>Phone</label><input id="rm-phone" value="${r ? esc(r.phone) : ""}">
+    <label>Phone</label><input id="rm-phone" inputmode="tel" maxlength="15" value="${r ? esc(r.phone) : ""}" placeholder="10-digit mobile">
     <label>UPI ID</label><input id="rm-upi" value="${r ? esc(r.upi_id || "") : ""}" placeholder="name@okbank">
     ${r ? `<label>GST %</label><input id="rm-gst" type="number" step="0.01" value="${r.gst_percent}">
       <div class="row">
@@ -1255,10 +1403,12 @@ function restaurantModal(r = null) {
     ${r ? "" : '<p class="small muted">New restaurant gets the standard menu, 12 tables, and an Admin staff (temporary PIN 1111).</p>'}`);
 }
 async function saveRestaurant(id) {
+  const phone = validPhone($("#rm-phone").value, false);
+  if (phone === null) return;
   try {
     if (id) {
       await api(`/api/owner/restaurants/${id}`, {method: "PUT", body: {
-        name: $("#rm-name").value, location: $("#rm-location").value, phone: $("#rm-phone").value,
+        name: $("#rm-name").value, location: $("#rm-location").value, phone,
         upi_id: $("#rm-upi").value.trim(), gst_percent: Number($("#rm-gst").value),
         online_on: Number($("#rm-online").value), active: Number($("#rm-active").value),
         passcode: $("#rm-pass").value}}, OWNER.token);
@@ -1266,7 +1416,7 @@ async function saveRestaurant(id) {
     } else {
       const d = await api("/api/owner/restaurants", {method: "POST", body: {
         code: $("#rm-code").value, name: $("#rm-name").value, passcode: $("#rm-pass").value,
-        location: $("#rm-location").value, phone: $("#rm-phone").value,
+        location: $("#rm-location").value, phone,
         upi_id: $("#rm-upi").value.trim()}}, OWNER.token);
       toast(`Created ${d.code} ✓ ${d.note}`);
     }

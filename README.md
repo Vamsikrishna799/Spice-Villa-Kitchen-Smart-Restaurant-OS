@@ -58,9 +58,17 @@ staff PINs under Staff → Edit.
    Set your **UPI ID** first in Settings. Print bill also carries the QR.
 5. **Online orders**: customers use `/order/SPICE`. Admin turns online orders
    ON/OFF from Home or Settings. When OFF, customers see "closed" and orders
-   are rejected. Payment is pay-at-counter / on-delivery (cash or UPI scan).
+   are rejected. Phone numbers are strictly validated (Indian mobile: 10 digits
+   starting 6-9, fake/repeated numbers rejected). Online orders arrive as
+   **Pending confirmation** — kitchen does not start until staff call/WhatsApp
+   the customer and tap Confirm (or Reject). Mark **No-show** if the customer
+   never comes; after 2 no-shows that number is blocked from online ordering
+   (Admin can unblock in Settings → Flagged customers). Customer history
+   (past orders / no-shows) shows on the order for Admin/Cashier. Payment is
+   pay-at-counter / on-delivery (cash or UPI scan) after confirmation.
 6. **Bookings**: customers use `/book/SPICE` (double-booking is prevented,
-   booking code for lookup/cancel).
+   booking code for lookup/cancel). Every screen has a Back button, including
+   the Book page.
 7. **Payment history** (Admin/Cashier): **Payments** screen lists every payment
    (date/time, order/token, table/type, customer, amount, method, received by,
    bill total, balance after, partial/paid-in-full status). Filter by
@@ -134,7 +142,7 @@ to schedule — the app cannot back up to a place it cannot reach.
 
 ```bash
 SPICE_DB=/tmp/test.db PORT=8765 .venv/bin/python app.py &
-SPICE_DB=/tmp/test.db python3 tests_smoke.py   # 112 end-to-end checks
+SPICE_DB=/tmp/test.db python3 tests_smoke.py   # 141 end-to-end checks
 ```
 
 ## Money, privacy & security

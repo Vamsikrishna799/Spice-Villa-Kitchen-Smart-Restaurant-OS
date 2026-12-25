@@ -61,6 +61,23 @@ def mask_phone(phone):
 def clean(v, maxlen):
     return str(v or "").strip()[:maxlen]
 
+def validate_phone(raw, required=True):
+    """Indian mobile: exactly 10 digits, starts 6-9. Strips +91 / 0 prefix, spaces.
+    Rejects fake patterns: all-identical, sequential, 1-2 digit repeats. Returns normalized."""
+    d = re.sub(r"\D", "", str(raw or ""))
+    if not d:
+        if required: raise HTTPException(400, "Enter a valid 10-digit mobile number")
+        return ""
+    if len(d) == 12 and d.startswith("91"): d = d[2:]
+    elif len(d) == 11 and d.startswith("0"): d = d[1:]
+    if len(d) != 10:
+        raise HTTPException(400, "Phone number must be exactly 10 digits")
+    if d[0] not in "6789":
+        raise HTTPException(400, "Enter a valid Indian mobile number (starts with 6, 7, 8 or 9)")
+    if len(set(d)) <= 2 or d in ("1234567890", "9876543210", "0123456789"):
+        raise HTTPException(400, "That phone number looks fake. Enter your real mobile number so we can call to confirm.")
+    return d
+
 # ---------- helpers ----------
 def db():
     c = sqlite3.connect(DB, timeout=30); c.row_factory = sqlite3.Row
@@ -132,6 +149,8 @@ CREATE TABLE IF NOT EXISTS display_state(restaurant_id INT PRIMARY KEY, order_id
 CREATE TABLE IF NOT EXISTS counters(restaurant_id INT, kind TEXT, value INT, PRIMARY KEY(restaurant_id,kind));
 CREATE TABLE IF NOT EXISTS sessions(token TEXT PRIMARY KEY, kind TEXT, owner_id INT, staff_id INT,
   restaurant_id INT, expires TEXT);
+CREATE TABLE IF NOT EXISTS customer_flags(restaurant_id INT, phone TEXT, no_shows INT DEFAULT 0,
+  blocked INT DEFAULT 0, updated TEXT, PRIMARY KEY(restaurant_id, phone));
 """
 
 MENU = [
@@ -250,6 +269,21 @@ class SettingsIn(BaseModel):
 def order_dict(c, o, role, detail=False):
     items = rows(c.execute("SELECT * FROM order_items WHERE order_id=? ORDER BY id", (o["id"],)))
     d = dict(o)
+    raw_phone = re.sub(r"\D", "", str(o.get("phone") or ""))[-10:]
+    if raw_phone and role in ("Admin", "Manager", "Cashier"):
+        hist = one(c.execute(
+            "SELECT COUNT(*) total, SUM(status='paid') paid, SUM(status='no_show') no_shows,"
+            " SUM(status='rejected') rejected FROM orders WHERE restaurant_id=? AND phone LIKE ?",
+            (o["restaurant_id"], "%" + raw_phone))) or {}
+        flag = one(c.execute("SELECT no_shows, blocked FROM customer_flags WHERE restaurant_id=? AND phone=?",
+                             (o["restaurant_id"], raw_phone)))
+        d["customer_history"] = {
+            "total_orders": hist.get("total") or 0, "paid_orders": hist.get("paid") or 0,
+            "no_shows": max(hist.get("no_shows") or 0, flag["no_shows"] if flag else 0),
+            "rejected": hist.get("rejected") or 0,
+            "blocked": bool(flag and flag["blocked"])}
+        if detail and str(o["type"]).startswith("online") and o["status"] not in ("paid", "cancelled", "rejected"):
+            d["confirm_phone"] = raw_phone  # staff must call/WhatsApp to confirm
     if not (detail and role == "Admin"):
         d["phone"] = mask_phone(d.get("phone"))
     tbl = one(c.execute("SELECT name FROM tables_ WHERE id=?", (o["table_id"],))) if o["table_id"] else None
@@ -278,11 +312,13 @@ def get_order(c, rid, oid):
     if not o: raise HTTPException(404, "Order not found")
     return o
 
-def add_items(c, rid, order, items, actor):
+def add_items(c, rid, order, items, actor, defer_kitchen=False):
     if not items: raise HTTPException(400, "Add at least one item")
     if len(items) > 100: raise HTTPException(400, "Too many items in one order")
-    cur = c.execute("INSERT INTO kitchen_tickets(restaurant_id,order_id,created) VALUES(?,?,?)",
-                    (rid, order["id"], now())); tid = cur.lastrowid
+    tid = None
+    if not defer_kitchen:
+        cur = c.execute("INSERT INTO kitchen_tickets(restaurant_id,order_id,created) VALUES(?,?,?)",
+                        (rid, order["id"], now())); tid = cur.lastrowid
     for it in items:
         m = one(c.execute("SELECT * FROM menu_items WHERE id=? AND restaurant_id=?", (it.menu_item_id, rid)))
         if not m: raise HTTPException(400, "Menu item not found")
@@ -290,23 +326,25 @@ def add_items(c, rid, order, items, actor):
         if it.qty < 1 or it.qty > 200: raise HTTPException(400, "Quantity must be 1-200")
         c.execute("INSERT INTO order_items(order_id,menu_item_id,name,price,qty,note,ticket_id) VALUES(?,?,?,?,?,?,?)",
                   (order["id"], m["id"], m["name"], m["price"], it.qty, clean(it.note, 200), tid))
-        c.execute("UPDATE menu_items SET stock=MAX(stock-?,0) WHERE id=?", (it.qty, m["id"]))
-    audit(c, rid, actor, f"Items added to {order['code']} (ticket #{tid})")
+        if not defer_kitchen:
+            c.execute("UPDATE menu_items SET stock=MAX(stock-?,0) WHERE id=?", (it.qty, m["id"]))
+    audit(c, rid, actor, f"Items added to {order['code']}" + (f" (ticket #{tid})" if tid else " (awaiting confirmation)"))
     return tid
 
-def create_order(c, rid, type_, table_id, waiter_id, name, phone, address, items, actor):
+def create_order(c, rid, type_, table_id, waiter_id, name, phone, address, items, actor, defer_kitchen=False):
     token = next_counter(c, rid, "token")
     code = f"ORD-{datetime.now():%y%m%d}-{token:04d}"
-    cur = c.execute("INSERT INTO orders(restaurant_id,code,token,type,table_id,waiter_id,customer_name,phone,address,created)"
-                    " VALUES(?,?,?,?,?,?,?,?,?,?)",
+    status = "pending_confirmation" if defer_kitchen else "new"
+    cur = c.execute("INSERT INTO orders(restaurant_id,code,token,type,table_id,waiter_id,customer_name,phone,address,status,created)"
+                    " VALUES(?,?,?,?,?,?,?,?,?,?,?)",
                     (rid, code, token, type_, table_id, waiter_id, clean(name, 80),
-                     clean(phone, 20), clean(address, 300), now()))
+                     clean(phone, 20), clean(address, 300), status, now()))
     oid = cur.lastrowid
     if table_id:
         c.execute("UPDATE tables_ SET status='occupied' WHERE id=? AND restaurant_id=?", (table_id, rid))
     o = get_order(c, rid, oid)
-    add_items(c, rid, o, items, actor)
-    audit(c, rid, actor, f"Order {code} created ({type_})")
+    add_items(c, rid, o, items, actor, defer_kitchen=defer_kitchen)
+    audit(c, rid, actor, f"Order {code} created ({type_})" + (" — pending confirmation" if defer_kitchen else ""))
     return get_order(c, rid, oid)
 
 # ---------- owner ----------
@@ -403,8 +441,10 @@ def owner_create(body: RestaurantIn, req: Request):
         c.close(); raise HTTPException(400, "That restaurant code is already used")
     if len(body.passcode) < 4:
         c.close(); raise HTTPException(400, "Passcode must be at least 4 characters")
+    try: phone = validate_phone(body.phone, required=False)
+    except HTTPException: c.close(); raise
     cur = c.execute("INSERT INTO restaurants(code,name,passcode_hash,location,phone,upi_id,created) VALUES(?,?,?,?,?,?,?)",
-                    (code, body.name.strip(), hash_secret(body.passcode), body.location, body.phone, body.upi_id, now()))
+                    (code, body.name.strip(), hash_secret(body.passcode), body.location, phone, body.upi_id, now()))
     rid = cur.lastrowid
     c.execute("INSERT INTO staff(restaurant_id,name,role,shift,pin_hash) VALUES(?,?,?,?,?)",
               (rid, "Admin", "Admin", "Flexible", hash_secret("1111")))
@@ -421,8 +461,10 @@ def owner_edit(rid: int, body: RestaurantEdit, req: Request):
     s = owner_auth(req); c = s["_c"]
     r = one(c.execute("SELECT * FROM restaurants WHERE id=?", (rid,)))
     if not r: c.close(); raise HTTPException(404, "Restaurant not found")
+    try: phone = validate_phone(body.phone, required=False)
+    except HTTPException: c.close(); raise
     c.execute("UPDATE restaurants SET name=?,location=?,phone=?,upi_id=?,gst_percent=?,online_on=?,active=? WHERE id=?",
-              (body.name or r["name"], body.location, body.phone, body.upi_id,
+              (body.name or r["name"], body.location, phone, body.upi_id,
                body.gst_percent, body.online_on, body.active, rid))
     if body.passcode:
         if len(body.passcode) < 4: c.close(); raise HTTPException(400, "Passcode must be at least 4 characters")
@@ -480,7 +522,8 @@ def logout(req: Request):
 def dashboard(req: Request):
     s = staff_auth(req); c = s["_c"]; rid, role = s["rid"], s["staff"]["role"]
     d = {"role": role, "name": s["staff"]["name"]}
-    d["active_orders"] = c.execute("SELECT COUNT(*) FROM orders WHERE restaurant_id=? AND status NOT IN ('paid','cancelled')", (rid,)).fetchone()[0]
+    d["active_orders"] = c.execute("SELECT COUNT(*) FROM orders WHERE restaurant_id=? AND status NOT IN ('paid','cancelled','rejected','no_show')", (rid,)).fetchone()[0]
+    d["pending_confirmation"] = c.execute("SELECT COUNT(*) FROM orders WHERE restaurant_id=? AND status='pending_confirmation'", (rid,)).fetchone()[0]
     d["kitchen_pending"] = c.execute("SELECT COUNT(*) FROM kitchen_tickets WHERE restaurant_id=? AND status IN ('pending','preparing')", (rid,)).fetchone()[0]
     d["tables_free"] = c.execute("SELECT COUNT(*) FROM tables_ WHERE restaurant_id=? AND status='free'", (rid,)).fetchone()[0]
     d["today_reservations"] = c.execute("SELECT COUNT(*) FROM reservations WHERE restaurant_id=? AND rdate=? AND status='booked'", (rid, today())).fetchone()[0]
@@ -564,8 +607,9 @@ def new_order(body: OrderIn, req: Request):
     if body.table_id and not one(c.execute("SELECT id FROM tables_ WHERE id=? AND restaurant_id=?", (body.table_id, s["rid"]))):
         c.close(); raise HTTPException(400, "Table not found")
     try:
+        phone = validate_phone(body.phone, required=False)
         o = create_order(c, s["rid"], body.type, body.table_id, waiter_id,
-                         body.customer_name, body.phone, body.address, body.items, s["staff"]["name"])
+                         body.customer_name, phone, body.address, body.items, s["staff"]["name"])
     except HTTPException:
         c.rollback(); c.close(); raise
     d = order_dict(c, o, s["staff"]["role"]); c.commit(); c.close(); return d
@@ -582,7 +626,9 @@ def one_order(oid: int, req: Request):
 def add_order_items(oid: int, items: list[ItemIn], req: Request):
     s = staff_auth(req); require(s, "Admin", "Manager", "Cashier", "Waiter"); c = s["_c"]
     o = get_order(c, s["rid"], oid)
-    if o["status"] in ("paid", "cancelled"): c.close(); raise HTTPException(400, "Order is closed")
+    if o["status"] in ("paid", "cancelled", "rejected", "no_show"): c.close(); raise HTTPException(400, "Order is closed")
+    if o["status"] == "pending_confirmation":
+        c.close(); raise HTTPException(400, "Confirm this online order first, then add items")
     if s["staff"]["role"] == "Waiter" and o["waiter_id"] != s["staff"]["id"]:
         c.close(); raise HTTPException(403, "This order is assigned to another waiter")
     try:
@@ -600,6 +646,8 @@ def order_status(oid: int, body: StatusIn, req: Request):
     o = get_order(c, s["rid"], oid)
     if body.status not in ("new","preparing","ready","served","billed","cancelled"):
         c.close(); raise HTTPException(400, "Invalid status")
+    if o["status"] in ("pending_confirmation", "rejected", "no_show"):
+        c.close(); raise HTTPException(400, "Use Confirm / Reject / No-show for this order")
     if s["staff"]["role"] == "Waiter" and o["waiter_id"] != s["staff"]["id"]:
         c.close(); raise HTTPException(403, "This order is assigned to another waiter")
     c.execute("UPDATE orders SET status=? WHERE id=?", (body.status, oid))
@@ -618,6 +666,79 @@ def assign_waiter(oid: int, body: AssignIn, req: Request):
     c.execute("UPDATE orders SET waiter_id=? WHERE id=?", (w["id"], oid))
     c.execute("INSERT INTO notifications(restaurant_id,staff_id,message,created) VALUES(?,?,?,?)",
               (s["rid"], w["id"], f"Order {o['code']} assigned to you", now()))
+    c.commit(); c.close(); return {"ok": True}
+
+@app.post("/api/orders/{oid}/confirm")
+def confirm_order(oid: int, req: Request):
+    """Online order confirmed by staff (called/WhatsApped customer) -> kitchen ticket created now."""
+    s = staff_auth(req); require(s, "Admin", "Manager", "Cashier"); c = s["_c"]
+    o = get_order(c, s["rid"], oid)
+    if o["status"] != "pending_confirmation":
+        c.close(); raise HTTPException(400, "Only pending-confirmation orders can be confirmed")
+    cur = c.execute("INSERT INTO kitchen_tickets(restaurant_id,order_id,created) VALUES(?,?,?)",
+                    (s["rid"], oid, now())); tid = cur.lastrowid
+    for it in rows(c.execute("SELECT * FROM order_items WHERE order_id=? AND ticket_id IS NULL", (oid,))):
+        c.execute("UPDATE order_items SET ticket_id=? WHERE id=?", (tid, it["id"]))
+        c.execute("UPDATE menu_items SET stock=MAX(stock-?,0) WHERE id=?", (it["qty"], it["menu_item_id"]))
+    c.execute("UPDATE orders SET status='new' WHERE id=?", (oid,))
+    audit(c, s["rid"], s["staff"]["name"], f"{o['code']} confirmed — sent to kitchen (ticket #{tid})")
+    d = order_dict(c, get_order(c, s["rid"], oid), s["staff"]["role"], detail=True)
+    c.commit(); c.close(); return d
+
+@app.post("/api/orders/{oid}/reject")
+def reject_order(oid: int, req: Request):
+    s = staff_auth(req); require(s, "Admin", "Manager", "Cashier"); c = s["_c"]
+    o = get_order(c, s["rid"], oid)
+    if o["status"] != "pending_confirmation":
+        c.close(); raise HTTPException(400, "Only pending-confirmation orders can be rejected")
+    c.execute("UPDATE orders SET status='rejected' WHERE id=?", (oid,))
+    audit(c, s["rid"], s["staff"]["name"], f"{o['code']} rejected (not confirmed)")
+    c.commit(); c.close(); return {"ok": True}
+
+@app.post("/api/orders/{oid}/no-show")
+def no_show_order(oid: int, req: Request):
+    """Customer never came. Repeat no-shows (>=2) block the phone from online ordering."""
+    s = staff_auth(req); require(s, "Admin", "Manager", "Cashier"); c = s["_c"]
+    o = get_order(c, s["rid"], oid)
+    if o["status"] in ("paid", "cancelled", "rejected", "no_show"):
+        c.close(); raise HTTPException(400, "This order is already closed")
+    c.execute("UPDATE orders SET status='no_show' WHERE id=?", (oid,))
+    c.execute("UPDATE kitchen_tickets SET status='done' WHERE order_id=? AND status!='done'", (oid,))
+    if o["table_id"]:
+        c.execute("UPDATE tables_ SET status='free' WHERE id=?", (o["table_id"],))
+    phone = re.sub(r"\D", "", str(o.get("phone") or ""))[-10:]
+    blocked = False; count = 0
+    if len(phone) == 10:
+        c.execute("INSERT INTO customer_flags(restaurant_id,phone,no_shows,blocked,updated) VALUES(?,?,1,0,?) "
+                  "ON CONFLICT(restaurant_id,phone) DO UPDATE SET no_shows=no_shows+1, updated=excluded.updated",
+                  (s["rid"], phone, now()))
+        flag = one(c.execute("SELECT * FROM customer_flags WHERE restaurant_id=? AND phone=?", (s["rid"], phone)))
+        count = flag["no_shows"]
+        if count >= 2 and not flag["blocked"]:
+            c.execute("UPDATE customer_flags SET blocked=1 WHERE restaurant_id=? AND phone=?", (s["rid"], phone))
+            blocked = True
+        elif flag["blocked"]:
+            blocked = True
+    audit(c, s["rid"], s["staff"]["name"],
+          f"{o['code']} marked no-show" + (f" — phone blocked from online ordering ({count} no-shows)" if blocked else ""))
+    c.commit(); c.close()
+    return {"ok": True, "no_shows": count, "blocked": blocked}
+
+@app.get("/api/customers/flagged")
+def flagged_customers(req: Request):
+    s = staff_auth(req); require(s, "Admin"); c = s["_c"]
+    out = rows(c.execute("SELECT phone,no_shows,blocked,updated FROM customer_flags "
+                         "WHERE restaurant_id=? ORDER BY no_shows DESC", (s["rid"],)))
+    c.close(); return out
+
+class UnblockIn(BaseModel): phone: str
+@app.post("/api/customers/unblock")
+def unblock_customer(body: UnblockIn, req: Request):
+    s = staff_auth(req); require(s, "Admin"); c = s["_c"]
+    phone = validate_phone(body.phone)
+    c.execute("UPDATE customer_flags SET blocked=0, no_shows=0, updated=? WHERE restaurant_id=? AND phone=?",
+              (now(), s["rid"], phone))
+    audit(c, s["rid"], s["staff"]["name"], f"Customer {mask_phone(phone)} unblocked from online ordering")
     c.commit(); c.close(); return {"ok": True}
 
 @app.post("/api/orders/{oid}/discount")
@@ -640,7 +761,10 @@ def upi_payload(c, rid, amount, code):
 @app.post("/api/orders/{oid}/display")
 def send_display(oid: int, req: Request):
     s = staff_auth(req); require(s, "Admin", "Cashier"); c = s["_c"]
-    o = get_order(c, s["rid"], oid); d = order_dict(c, o, s["staff"]["role"])
+    o = get_order(c, s["rid"], oid)
+    if o["status"] in ("pending_confirmation", "rejected", "no_show", "cancelled"):
+        c.close(); raise HTTPException(400, "Confirm this order before billing")
+    d = order_dict(c, o, s["staff"]["role"])
     payload = upi_payload(c, s["rid"], d["balance"], o["code"])
     if not payload:
         c.close(); raise HTTPException(400, "UPI not set — Admin: add your UPI ID in Settings so payment goes to your account")
@@ -656,7 +780,10 @@ def send_display(oid: int, req: Request):
 @app.post("/api/orders/{oid}/pay")
 def pay_order(oid: int, body: PayIn, req: Request):
     s = staff_auth(req); require(s, "Admin", "Cashier"); c = s["_c"]
-    o = get_order(c, s["rid"], oid); d = order_dict(c, o, s["staff"]["role"])
+    o = get_order(c, s["rid"], oid)
+    if o["status"] in ("pending_confirmation", "rejected", "no_show", "cancelled"):
+        c.close(); raise HTTPException(400, "Confirm this order before taking payment")
+    d = order_dict(c, o, s["staff"]["role"])
     if body.amount <= 0 or body.amount > 1000000: c.close(); raise HTTPException(400, "Enter a valid amount")
     if body.method not in ("cash", "upi", "card"): c.close(); raise HTTPException(400, "Invalid method")
     c.execute("INSERT INTO payments(restaurant_id,order_id,amount,method,by_staff,created) VALUES(?,?,?,?,?,?)",
@@ -911,8 +1038,10 @@ def put_settings(body: SettingsIn, req: Request):
         c.close(); raise HTTPException(400, "UPI ID looks wrong — example: yourname@okhdfcbank")
     if not (0 <= body.gst_percent <= 50):
         c.close(); raise HTTPException(400, "GST % must be 0-50")
+    try: phone = validate_phone(body.phone, required=False)
+    except HTTPException: c.close(); raise
     c.execute("UPDATE restaurants SET name=?,location=?,phone=?,upi_id=?,gst_percent=?,online_on=? WHERE id=?",
-              (clean(body.name, 80) or r["name"], clean(body.location, 200), clean(body.phone, 20), upi,
+              (clean(body.name, 80) or r["name"], clean(body.location, 200), phone, upi,
                body.gst_percent, body.online_on, s["rid"]))
     audit(c, s["rid"], s["staff"]["name"], "Settings updated")
     c.commit(); c.close(); return {"ok": True}
@@ -961,27 +1090,37 @@ def public_order(code: str, body: PublicOrderIn, req: Request):
     c = db(); r = restaurant_by_code(c, code)
     if not r["online_on"]:
         c.close(); raise HTTPException(403, "Online orders are currently closed")
-    if not body.customer_name.strip() or not (10 <= len(re.sub(r"\D", "", body.phone)) <= 15):
-        c.close(); raise HTTPException(400, "Enter your name and a valid phone number")
+    if not body.customer_name.strip():
+        c.close(); raise HTTPException(400, "Enter your name")
+    try: phone = validate_phone(body.phone)
+    except HTTPException: c.close(); raise
+    flag = one(c.execute("SELECT blocked FROM customer_flags WHERE restaurant_id=? AND phone=?", (r["id"], phone)))
+    if flag and flag["blocked"]:
+        c.close(); raise HTTPException(403, "Online ordering is not available for this number. Please call the restaurant to order.")
     if body.type not in ("pickup", "delivery"):
         c.close(); raise HTTPException(400, "Choose pickup or delivery")
     if body.type == "delivery" and not body.address.strip():
         c.close(); raise HTTPException(400, "Enter delivery address")
     try:
         o = create_order(c, r["id"], "online-" + body.type, None, None,
-                         body.customer_name.strip(), body.phone.strip(), body.address, body.items, "online customer")
+                         body.customer_name.strip(), phone, body.address, body.items,
+                         "online customer", defer_kitchen=True)
     except HTTPException:
         c.rollback(); c.close(); raise
     d = order_dict(c, o, "Admin"); c.commit(); c.close()
     return {"code": d["code"], "token": d["token"], "total": d["total"],
-            "message": "Order placed. Pay at counter / on delivery."}
+            "status": "pending_confirmation",
+            "message": "Order received! We will call or WhatsApp you to confirm before cooking. "
+                       "Please keep your phone reachable. Pay at counter / on delivery after confirmation."}
 
 @app.post("/api/public/{code}/reserve")
 def public_reserve(code: str, body: ReservationIn, req: Request):
     rate_limit(req, "pub-reserve:" + code.upper(), 30, window=600)
     c = db(); r = restaurant_by_code(c, code)
-    if not body.name.strip() or not (10 <= len(re.sub(r"\D", "", body.phone)) <= 15):
-        c.close(); raise HTTPException(400, "Enter your name and a valid phone number")
+    if not body.name.strip():
+        c.close(); raise HTTPException(400, "Enter your name")
+    try: phone = validate_phone(body.phone)
+    except HTTPException: c.close(); raise
     if body.rdate < today():
         c.close(); raise HTTPException(400, "Choose today or a future date")
     table_id = body.table_id
@@ -1000,7 +1139,7 @@ def public_reserve(code: str, body: ReservationIn, req: Request):
         table_id = free[0]["id"]
     code_ = "RSV-" + secrets.token_hex(3).upper()
     c.execute("INSERT INTO reservations(restaurant_id,code,name,phone,rdate,rtime,guests,table_id,created) VALUES(?,?,?,?,?,?,?,?,?)",
-              (r["id"], code_, clean(body.name, 80), clean(body.phone, 20), body.rdate, body.rtime,
+              (r["id"], code_, clean(body.name, 80), phone, body.rdate, body.rtime,
                max(1, min(body.guests, 50)), table_id, now()))
     tname = c.execute("SELECT name FROM tables_ WHERE id=?", (table_id,)).fetchone()[0]
     c.commit(); c.close()

@@ -117,30 +117,96 @@ print("== online orders toggle ==")
 s, pub = call("GET", "/api/public/SPICE")
 check("public page shows location+menu", pub["restaurant"]["location"] == "Main Road, Ongole" and len(pub["menu"]) == 23)
 call("POST", "/api/settings/online/0", {}, token=admin)
-s, d = call("POST", "/api/public/SPICE/order", {"customer_name": "Test", "phone": "9876543210",
+s, d = call("POST", "/api/public/SPICE/order", {"customer_name": "Test", "phone": "9845098765",
     "type": "pickup", "items": [{"menu_item_id": biryani["id"], "qty": 1}]})
 check("online OFF rejects order", s == 403, str(d))
 call("POST", "/api/settings/online/1", {}, token=admin)
-s, d = call("POST", "/api/public/SPICE/order", {"customer_name": "Test", "phone": "9876543210",
+s, d = call("POST", "/api/public/SPICE/order", {"customer_name": "Test", "phone": "9845098765",
     "type": "delivery", "address": "Some street", "items": [{"menu_item_id": biryani["id"], "qty": 2}]})
 check("online ON accepts, token given", s == 200 and d["token"] >= 1 and d["total"] > 0, str(d))
 
 print("== reservations ==")
-s, r1 = call("POST", "/api/public/SPICE/reserve", {"name": "A", "phone": "9876543210",
+s, r1 = call("POST", "/api/public/SPICE/reserve", {"name": "A", "phone": "9845098765",
     "rdate": "2099-01-01", "rtime": "19:30", "guests": 2, "table_id": tables[1]["id"]})
 check("reservation booked with code", s == 200 and r1["code"].startswith("RSV-"), str(r1))
-s, d = call("POST", "/api/public/SPICE/reserve", {"name": "B", "phone": "9876543211",
+s, d = call("POST", "/api/public/SPICE/reserve", {"name": "B", "phone": "9845098766",
     "rdate": "2099-01-01", "rtime": "19:30", "guests": 2, "table_id": tables[1]["id"]})
 check("double booking prevented", s == 409, str(d))
 s, d = call("GET", f"/api/public/SPICE/reservation/{r1['code']}")
 check("booking lookup without phone blocked (privacy)", s == 404)
 s, d = call("GET", f"/api/public/SPICE/reservation/{r1['code']}?phone=9000000000")
 check("booking lookup wrong phone blocked", s == 404)
-s, d = call("GET", f"/api/public/SPICE/reservation/{r1['code']}?phone=9876543210")
+s, d = call("GET", f"/api/public/SPICE/reservation/{r1['code']}?phone=9845098765")
 check("booking lookup works with code+phone, phone masked",
-      s == 200 and d["status"] == "booked" and "987654" not in d["phone"] and d["phone"].endswith("3210"), str(d))
-s, d = call("POST", f"/api/public/SPICE/reservation/{r1['code']}/cancel", {"phone": "9876543210"})
+      s == 200 and d["status"] == "booked" and "984509" not in d["phone"] and d["phone"].endswith("8765"), str(d))
+s, d = call("POST", f"/api/public/SPICE/reservation/{r1['code']}/cancel", {"phone": "9845098765"})
 check("booking cancel works", s == 200)
+
+print("== phone validation + online confirmation / no-show ==")
+for bad in ["11111111111", "1111111111", "1234567890", "9876543210", "5845098765", "98450", "1212121212"]:
+    s, d = call("POST", "/api/public/SPICE/order", {"customer_name": "Fake", "phone": bad,
+        "type": "pickup", "items": [{"menu_item_id": biryani["id"], "qty": 1}]})
+    check(f"fake/invalid phone rejected: {bad}", s == 400, str(d))
+s, d = call("POST", "/api/public/SPICE/reserve", {"name": "Fake", "phone": "11111111111",
+    "rdate": "2099-01-02", "rtime": "19:30", "guests": 2})
+check("reservation fake phone rejected", s == 400, str(d))
+# +91 with spaces accepted, normalized, pending confirmation, NO kitchen ticket yet
+s, d = call("POST", "/api/public/SPICE/order", {"customer_name": "Confirm Me",
+    "phone": "+91 98450 11112", "type": "pickup",
+    "items": [{"menu_item_id": paneer["id"], "qty": 1}]})
+check("online order pending confirmation", s == 200 and d.get("status") == "pending_confirmation"
+      and "confirm" in d["message"].lower(), str(d))
+s, ol = call("GET", "/api/orders?status=pending_confirmation", token=admin)
+pend = [o for o in ol if o["code"] == d["code"]]
+check("pending order listed for staff", len(pend) == 1, str(ol)[:200]); pend_id = pend[0]["id"]
+s, tix = call("GET", "/api/kitchen", token=kitchen)
+check("no kitchen ticket before confirm", all(t["order_id"] != pend_id for t in tix))
+s, d = call("POST", f"/api/orders/{pend_id}/pay", {"amount": 10, "method": "cash"}, token=cashier)
+check("cannot take payment before confirm", s == 400)
+s, d = call("POST", f"/api/orders/{pend_id}/confirm", {}, token=waiter)
+check("waiter cannot confirm online order", s == 403)
+s, od = call("GET", f"/api/orders/{pend_id}", token=cashier)
+check("cashier detail has confirm phone + history", od.get("confirm_phone") == "9845011112"
+      and od["customer_history"]["total_orders"] >= 1, str(od)[:300])
+s, d = call("POST", f"/api/orders/{pend_id}/confirm", {}, token=cashier)
+check("confirm -> status new", s == 200 and d["status"] == "new", str(d)[:200])
+s, tix = call("GET", "/api/kitchen", token=kitchen)
+check("kitchen ticket after confirm", any(t["order_id"] == pend_id for t in tix))
+# reject flow
+s, d = call("POST", "/api/public/SPICE/order", {"customer_name": "Reject Me",
+    "phone": "9845011113", "type": "pickup", "items": [{"menu_item_id": paneer["id"], "qty": 1}]})
+s, ol = call("GET", "/api/orders?status=pending_confirmation", token=admin)
+rej_id = [o for o in ol if o["code"] == d["code"]][0]["id"]
+s, d = call("POST", f"/api/orders/{rej_id}/reject", {}, token=manager)
+check("manager can reject pending order", s == 200)
+s, tix = call("GET", "/api/kitchen", token=kitchen)
+check("rejected order never reaches kitchen", all(t["order_id"] != rej_id for t in tix))
+# no-show twice -> blocked -> unblock
+for i in (1, 2):
+    s, d = call("POST", "/api/public/SPICE/order", {"customer_name": "No Show",
+        "phone": "9845022223", "type": "pickup", "items": [{"menu_item_id": paneer["id"], "qty": 1}]})
+    check(f"no-show customer order {i} accepted", s == 200, str(d))
+    s, ol = call("GET", "/api/orders?status=pending_confirmation", token=admin)
+    ns_id = [o for o in ol if o["code"] == d["code"]][0]["id"]
+    call("POST", f"/api/orders/{ns_id}/confirm", {}, token=cashier)
+    s, d = call("POST", f"/api/orders/{ns_id}/no-show", {}, token=cashier)
+    check(f"no-show {i} marked", s == 200 and d["no_shows"] == i, str(d))
+check("repeat no-show phone blocked", d["blocked"] is True)
+s, d = call("POST", "/api/public/SPICE/order", {"customer_name": "No Show",
+    "phone": "9845022223", "type": "pickup", "items": [{"menu_item_id": paneer["id"], "qty": 1}]})
+check("blocked phone cannot order online", s == 403, str(d))
+s, fl = call("GET", "/api/customers/flagged", token=admin)
+check("flagged list shows blocked customer", any(f["phone"] == "9845022223" and f["blocked"] for f in fl), str(fl))
+s, d = call("POST", "/api/customers/unblock", {"phone": "9845022223"}, token=cashier)
+check("cashier cannot unblock", s == 403)
+s, d = call("POST", "/api/customers/unblock", {"phone": "+91 9845022223"}, token=admin)
+check("admin unblocks customer", s == 200)
+s, d = call("POST", "/api/public/SPICE/order", {"customer_name": "No Show",
+    "phone": "9845022223", "type": "pickup", "items": [{"menu_item_id": paneer["id"], "qty": 1}]})
+check("unblocked phone can order again", s == 200, str(d))
+s, dash = call("GET", "/api/dashboard", token=admin)
+check("dashboard counts pending confirmation", dash.get("pending_confirmation", 0) >= 1, str(dash))
+
 
 print("== attendance / reports ==")
 s, d = call("POST", "/api/attendance/in", {}, token=waiter); check("check in", s == 200)
@@ -256,7 +322,7 @@ s, ol = call("GET", "/api/orders", token=admin)
 mine = [o for o in ol if o["id"] == o6["id"]]
 check("order list masks phone even for admin", mine and "981234" not in mine[0]["phone"])
 s, rl = call("GET", "/api/reservations", token=cashier)
-check("cashier reservations mask phones", all("987654" not in (r["phone"] or "") for r in rl))
+check("cashier reservations mask phones", all("984509" not in (r["phone"] or "") for r in rl))
 # 30-day range includes today's payments; summary consistent
 from30 = (_d2.date.today() - _d2.timedelta(days=29)).isoformat()
 s, ph30 = call("GET", f"/api/payments?date_from={from30}&date_to={_d2.date.today().isoformat()}", token=admin)
