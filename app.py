@@ -12,6 +12,7 @@ from pydantic import BaseModel, Field
 
 BASE = Path(__file__).parent
 DB = os.environ.get("SPICE_DB", str(BASE / "spice_villa.db"))
+Path(DB).parent.mkdir(parents=True, exist_ok=True)  # e.g. /data volume on hosting
 app = FastAPI(title="Spice Villa's Kitchen", docs_url=None, redoc_url=None, openapi_url=None)
 
 # ---------- security middleware ----------

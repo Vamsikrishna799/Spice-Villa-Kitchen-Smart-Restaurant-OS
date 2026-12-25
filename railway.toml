@@ -1,0 +1,13 @@
+# Railway — Spice Villa's Kitchen (full version)
+# Attach a Railway Volume mounted at /data so the database persists,
+# and set env SPICE_DB=/data/spice_villa.db in the service variables.
+# Without a volume the database resets on redeploy and data is lost.
+[build]
+builder = "DOCKERFILE"
+dockerfilePath = "Dockerfile"
+
+[deploy]
+healthcheckPath = "/api/health"
+healthcheckTimeout = 60
+restartPolicyType = "ON_FAILURE"
+restartPolicyMaxRetries = 5

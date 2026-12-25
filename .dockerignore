@@ -1,0 +1,9 @@
+.venv/
+__pycache__/
+*.db
+*.db-wal
+*.db-shm
+backups/
+.git/
+*.muse-github-snapshot-sync.json
+static/icons/*.png

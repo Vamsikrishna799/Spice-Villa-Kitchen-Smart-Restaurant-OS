@@ -87,21 +87,41 @@ staff PINs under Staff → Edit.
    Same for the counter QR display tablet: open `/display/SPICE` and add to
    home screen.
 
-## Free hosting options
+## Live hosting (full version — data must not be lost)
 
-The app is one Python process + one SQLite file (`spice_villa.db`).
+This is the full version, ready for anyone to use immediately once hosted.
+The app is one Python process + one SQLite file. On hosting, the database
+lives at **`SPICE_DB=/data/spice_villa.db`**, so **`/data` must be a
+persistent volume/disk**. Hosting files in this repo: `Dockerfile`,
+`render.yaml`, `railway.toml`, `Procfile`, `.dockerignore`. The container
+generates PWA icons, serves on `$PORT`, and health-checks `/api/health`.
 
-- **Render** (free web service): New → Web Service → connect GitHub repo →
-  Build: `pip install -r requirements.txt` → Start: `python app.py`.
-  Note: free tier disk is temporary — attach a persistent disk (paid) or the
-  database resets on redeploy. Good for demo/testing.
-- **Railway / Fly.io**: similar; add a volume mounted at the app folder so
-  `spice_villa.db` persists.
-- **Any VPS** (most reliable for daily restaurant use): clone, `./run.sh`
-  behind nginx/Caddy for HTTPS, keep `spice_villa.db` backed up.
+> ⚠️ **Free-tier warning:** without a persistent volume/disk, the database
+> resets on every redeploy/restart — orders, payments and settings would be
+> lost. Free tiers are only for trying the screens. For real use, pick one
+> of the persistent options below.
+
+- **Railway (recommended, easy):** New Project → Deploy from GitHub repo
+  (uses `Dockerfile` + `railway.toml`) → add a **Volume mounted at `/data`**
+  → set variable `SPICE_DB=/data/spice_villa.db`. HTTPS link is automatic;
+  open it and the app is live.
+- **Render:** New → Blueprint → connect this repo (`render.yaml`). It
+  configures a Docker web service, health check `/api/health`,
+  `SPICE_DB=/data/spice_villa.db`, and a 1 GB persistent disk at `/data`.
+  **The disk requires a paid plan** — on the free plan Render gives no
+  persistent disk and the database would reset.
+- **Any VPS** (most reliable for daily restaurant use): clone, then
+  `docker build -t spice-villa . && docker run -d --restart unless-stopped
+  -p 8000:8000 -v spice-data:/data spice-villa` behind nginx/Caddy for
+  HTTPS — or simply `./run.sh` behind Caddy. Keep backups (below).
 - **Restaurant computer**: run `./run.sh` on the counter PC and open
   `http://<pc-ip>:8000` from phones/tablets on the same Wi-Fi. Works fully
   offline inside the restaurant (online customer ordering needs hosting).
+
+**First run anywhere:** the database seeds itself (Spice Villa restaurant +
+staff). Immediately change all temporary logins/PINs (table above), set the
+restaurant location and UPI ID inside the app, and generate the Owner
+recovery code. Then anyone can use it straight away.
 
 **Backup**: run `./backup.sh` — it saves a timestamped copy of the whole
 database into `backups/` (keeps newest 30) and is safe while the app runs.

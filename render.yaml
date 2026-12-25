@@ -1,0 +1,19 @@
+# Render Blueprint — Spice Villa's Kitchen (full version, data must not be lost)
+# IMPORTANT: the persistent disk below requires a PAID Render plan.
+# On the free plan there is no persistent disk: the SQLite database in /data
+# is wiped on every redeploy/restart, so orders/payments would be lost.
+# For real use keep the disk (paid) or use Railway with a volume / a VPS.
+services:
+  - type: web
+    name: spice-villa-kitchen
+    runtime: docker
+    plan: starter
+    healthCheckPath: /api/health
+    envVars:
+      - key: SPICE_DB
+        value: /data/spice_villa.db
+      # PORT is provided automatically by Render.
+    disk:
+      name: spice-villa-data
+      mountPath: /data
+      sizeGB: 1
