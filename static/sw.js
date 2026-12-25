@@ -1,5 +1,5 @@
-const CACHE = "spice-villa-v13";
-const SHELL = ["/", "/static/style.css", "/static/app.js", "/static/manifest.webmanifest",
+const CACHE = "spice-villa-v14";
+const SHELL = ["/", "/static/style.css", "/static/app.js", "/static/manifest.webmanifest", "/static/img/restaurant-ambience.svg",
   "/static/icons/icon-192.png", "/static/icons/icon-512.png"];
 self.addEventListener("install", e => {
   e.waitUntil(caches.open(CACHE).then(c => c.addAll(SHELL)).then(() => self.skipWaiting()));

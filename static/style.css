@@ -771,3 +771,147 @@ th{color:var(--muted)}th,td{border-bottom-color:var(--line2)}
 .online-link-card,.online-link-compact{border-color:rgba(201,138,45,.5)}
 .online-link-meta a{color:#b03024}
 .dash-footer{color:#c9a875}.dash-footer a{color:#f0b34e}
+
+/* ==== THEME v5 FINAL: calm fresh restaurant — ivory / sage / peach ====
+   Stress-free low-saturation palette, restaurant imagery accents,
+   minimal motion, generous spacing, clear hierarchy. Work screens clean. */
+:root{
+  --bg:#f4f1e6; --bg2:#ece7d6; --surface:#fffdf7; --surface2:#faf6ec; --surface3:#f1ead9;
+  --maroon:#b05a3c; --maroon2:#c4704f; --maroon-deep:#7c3f28;
+  --gold:#a87c2a; --gold2:#c99a3f; --gold-soft:rgba(201,154,63,.15);
+  --ink:#2f352c; --ink2:#46503f; --muted:#5d6852; --faint:#7c8770;
+  --line:rgba(125,155,118,.4); --line2:rgba(95,127,92,.22);
+  --ok:#2e7d4f; --ok-bg:rgba(46,125,79,.12); --bad:#b3261e; --bad-bg:rgba(179,38,30,.09);
+  --warn:#96660a; --warn-bg:rgba(201,154,63,.18); --info:#33658a; --info-bg:rgba(51,101,138,.11);
+  --shadow:0 12px 32px rgba(74,88,60,.16),0 2px 8px rgba(74,88,60,.10);
+  --shadow-s:0 4px 16px rgba(74,88,60,.10);
+  --radius:20px;
+}
+html,body{color:var(--ink);background:
+  radial-gradient(900px 480px at 90% -8%,rgba(242,201,164,.55),transparent 62%),
+  radial-gradient(820px 460px at -8% 0%,rgba(168,185,138,.45),transparent 60%),
+  linear-gradient(180deg,#f8f5ec,var(--bg) 48%,#eee8d6);
+  background-attachment:fixed}
+body::before{opacity:.35;background:
+  radial-gradient(560px 300px at 85% -6%,rgba(242,201,164,.5),transparent 65%),
+  radial-gradient(520px 300px at 4% 106%,rgba(168,185,138,.45),transparent 65%)}
+h1,h2{color:#33402e} a{color:#8a5a1e}
+::selection{background:#d9e4c8;color:#2f352c}
+::-webkit-scrollbar-thumb{background:#b9c4a4;border-color:var(--bg)}
+.card,.ticket,.table-tile,.menu-item,.modal{
+  background:#fffdf7;border:1px solid var(--line2);color:var(--ink);box-shadow:var(--shadow-s);
+  backdrop-filter:none;-webkit-backdrop-filter:none}
+.card{padding:1.35rem;margin-bottom:1.15rem;animation:none}
+.card h1,.card h2,.modal h1,.modal h2{color:#33402e}
+.card.clickable:hover,.stat.clickable:hover{transform:none;border-color:rgba(125,155,118,.65);box-shadow:var(--shadow)}
+.stat::after{display:none}
+.hero{color:#33402e;border:1px solid rgba(125,155,118,.4);box-shadow:var(--shadow-s);padding:1.9rem 1.7rem;
+  background:
+    linear-gradient(90deg,rgba(248,245,236,.94) 0%,rgba(248,245,236,.82) 52%,rgba(248,245,236,.25) 100%),
+    url("/static/img/restaurant-ambience.svg") center/cover no-repeat}
+.hero::after{display:none}
+.hero h1{color:#33402e}.hero .sub{color:var(--ink2)}.hero .tagline{color:#8a5a1e}
+.auth-wrap::before{background:
+  linear-gradient(180deg,rgba(248,245,236,.35),rgba(244,241,230,.88) 78%),
+  url("/static/img/restaurant-ambience.svg") center 18%/cover no-repeat}
+.auth-wrap::after{display:none}
+.auth-card{background:rgba(255,253,247,.96);border:1px solid rgba(125,155,118,.45);color:var(--ink);box-shadow:var(--shadow)}
+.auth-card h1,.auth-card h2{color:#33402e}
+.auth-card::before{border-color:rgba(125,155,118,.25)}
+.logo-badge{background:linear-gradient(150deg,#7d9b76,#4a6b4a);border-color:rgba(242,201,164,.9);color:#fff8ec;
+  animation:none;box-shadow:0 10px 26px rgba(74,107,74,.35)}
+.tagline{color:#8a5a1e}.auth-card .tagline{color:#8a5a1e}
+.food-art{color:#7d9b76}.food-art .mid{color:#c4704f}
+.food-art svg{filter:none}
+input,select,textarea{background:#fff;border:1px solid rgba(95,127,92,.4);color:var(--ink);border-radius:14px}
+input::placeholder,textarea::placeholder{color:#8b967c}
+input:focus,select:focus,textarea:focus{border-color:#7d9b76;box-shadow:0 0 0 3px rgba(125,155,118,.22)}
+select option{background:#fff;color:var(--ink)}
+label{color:var(--ink2)}
+.btn{background:#4a6b4a;color:#fffdf7;border-color:rgba(74,107,74,.6);box-shadow:0 6px 16px rgba(74,107,74,.28)}
+.btn:hover{filter:brightness(1.07);box-shadow:0 8px 20px rgba(74,107,74,.32)}
+.btn.secondary{background:#f6e3cd;color:#7c4a1e;border-color:rgba(196,112,79,.5);box-shadow:none}
+.btn.ghost{background:#fff;color:var(--ink2);border-color:var(--line2);box-shadow:none}
+.btn.ghost:hover{color:#4a6b4a;border-color:rgba(125,155,118,.65)}
+.btn.ok{background:#2e7d4f;color:#eafff2}
+.btn.danger{background:#b3261e;color:#fff}
+.chip{background:#fff;color:var(--ink2);border-color:var(--line2)}
+.chip:hover{color:#4a6b4a;border-color:rgba(125,155,118,.65)}
+.chip.active{background:#4a6b4a;color:#fffdf7;border-color:#4a6b4a;box-shadow:none}
+.badge{background:rgba(201,154,63,.16);color:#7a5410;border-color:rgba(201,154,63,.45)}
+.badge.ok{color:#1f6b40}.badge.bad{color:#b3261e}.badge.warn{color:#7a5410}
+.badge.grey{background:rgba(95,127,92,.1);color:var(--muted)}
+.empty{background:rgba(255,253,247,.7);border-color:rgba(125,155,118,.45);color:var(--muted)}
+.error-box{color:#b3261e}.ok-box{color:#1f6b40}
+#toast{background:#33402e;color:#f4f1e6;border-color:rgba(168,185,138,.6)}
+.sidebar{background:linear-gradient(185deg,#435c40,#33482f 60%,#2a3d27);border-right:1px solid rgba(168,185,138,.35);color:#eef2e2}
+.sidebar .brand b{color:#fffdf7}.sidebar .brand .small{color:#c8d4b4}
+.nav-label{color:#a9bc94}.nav-item{color:#eef2e2}
+.nav-item:hover{background:rgba(255,255,255,.09);color:#fff}
+.nav-item.active{background:rgba(242,201,164,.28);color:#fff;box-shadow:none}
+.nav-item.active::before{background:#f2c9a4}
+.nav-item.active svg{color:#f2c9a4}
+.nav-badge{background:#f2c9a4;color:#5a3a14}
+.topbar{background:rgba(255,253,247,.9);border:1px solid var(--line2);color:var(--ink);box-shadow:var(--shadow-s)}
+.topbar .muted{color:var(--muted)}
+.icon-btn{background:#fff;color:var(--ink2);border-color:var(--line2)}
+.icon-btn:hover{color:#4a6b4a;border-color:rgba(125,155,118,.65)}
+.bottom-nav{background:rgba(51,72,47,.98)!important;border-top:1px solid rgba(168,185,138,.4)}
+.bottom-nav button{color:#c8d4b4}.bottom-nav button.active{color:#f2c9a4}
+.staff-tile,.staff-row{background:#fffdf7;color:var(--ink);border:1px solid var(--line2);box-shadow:var(--shadow-s)}
+button.staff-row:hover{transform:none;border-color:rgba(125,155,118,.7);box-shadow:var(--shadow)}
+.staff-group-head{color:#4a6b4a}
+.staff-group-head::after{background:linear-gradient(90deg,rgba(125,155,118,.55),transparent)}
+.staff-count{color:#4a6b4a;background:rgba(125,155,118,.16);border-color:rgba(125,155,118,.45)}
+.avatar{background:linear-gradient(150deg,#7d9b76,#4a6b4a);border-color:rgba(242,201,164,.9);color:#fff8ec;box-shadow:none}
+.pin-pad button{background:#fff;color:#33402e;border-color:var(--line2);box-shadow:var(--shadow-s)}
+.pin-pad button:hover{color:#4a6b4a;border-color:rgba(125,155,118,.7)}
+.pin-pad button:active{background:#4a6b4a;color:#fff}
+.pin-dots span{border-color:rgba(125,155,118,.7)}
+.pin-dots span.filled{background:#7d9b76;border-color:#7d9b76;box-shadow:none}
+.price{color:#8a4a26}.stat-view,.stat-arrow,.staff-chevron{color:#4a6b4a}
+.stat::before{background:linear-gradient(180deg,#a8b98a,#7d9b76)}
+.stat .stat-ic{background:rgba(125,155,118,.15);border-color:rgba(125,155,118,.4);color:#4a6b4a}
+th{color:var(--muted)}th,td{border-bottom-color:var(--line2)}
+.table-tile .tshape{background:rgba(125,155,118,.14);border-color:rgba(125,155,118,.55);color:#4a6b4a}
+.table-tile.occupied{border-color:rgba(196,112,79,.65);background:#fdf3e4}
+.table-tile.occupied .tshape{color:#8a4a26;border-color:rgba(196,112,79,.7);background:rgba(242,201,164,.35)}
+.ticket{border-top-color:#d9b36a}.ticket.preparing{border-top-color:#7aa5c4}.ticket.ready{border-top-color:#2e7d4f}
+.cart-bar{background:#33402e;border-top:1px solid rgba(168,185,138,.45);color:#f4f1e6}
+.qty-ctl button{background:#f1ead9;color:#4a6b4a;border-color:rgba(125,155,118,.5)}
+.qty-ctl button:hover{background:#4a6b4a;color:#fff}
+.bill-num{background:#7d9b76;color:#fff}
+.bill-total-amt{color:#33402e}
+.bill-step{border-bottom-color:var(--line2)}
+.bill-saved{background:rgba(46,125,79,.13);color:#1f6b40}
+.pay-method{background:#fff;border-color:var(--line2);color:var(--ink)}
+.pay-method.sel{border-color:#7d9b76;background:rgba(125,155,118,.15);box-shadow:0 0 0 2px rgba(125,155,118,.35)}
+.bill-change{background:#f1ead9}
+.public-hero{border-radius:24px;margin-bottom:1.2rem;padding:2.4rem 1rem 1.7rem;overflow:hidden;
+  border:1px solid rgba(125,155,118,.4);
+  background:
+    linear-gradient(180deg,rgba(248,245,236,.88),rgba(248,245,236,.96) 82%),
+    url("/static/img/restaurant-ambience.svg") center 30%/cover no-repeat}
+.public-hero::after{display:none}
+.public-hero h1{color:#33402e}.public-hero .meta{color:var(--muted)}
+.token-big{color:#4a6b4a;text-shadow:none}
+.display-wrap{color:#33402e;background:
+  linear-gradient(180deg,rgba(248,245,236,.82),rgba(244,241,230,.96) 80%),
+  url("/static/img/restaurant-ambience.svg") center 15%/cover no-repeat}
+.display-wrap::before{display:none}
+.display-amount{color:#33402e;text-shadow:none}
+.display-qr{box-shadow:var(--shadow);border-color:rgba(125,155,118,.5)}
+.modal-back{background:rgba(47,53,44,.5)}
+.modal-x{background:#f1ead9;color:var(--ink2);border-color:var(--line2)}
+.online-link-card,.online-link-compact{border-color:rgba(125,155,118,.5)}
+.online-link-meta a{color:#8a5a1e}
+.dash-footer{color:var(--muted)}.dash-footer a{color:#4a6b4a}
+.switch .track{background:#c9d2b6;border-color:var(--line2)}
+.switch input:checked + .track{background:#4a6b4a}
+.menu-item:hover{background:rgba(125,155,118,.07)}
+.cat-title{color:#4a6b4a}
+.cat-title::after{background:linear-gradient(90deg,rgba(125,155,118,.55),transparent)}
+/* minimal motion everywhere */
+*{transition-duration:.15s!important}
+.card,.auth-card,.modal{animation:none!important}
+@media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
