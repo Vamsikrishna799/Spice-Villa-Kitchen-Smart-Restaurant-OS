@@ -514,3 +514,5 @@ input[type="date"],input[type="time"]{color-scheme:light}
 .bill-step{border-bottom-color:rgba(122,22,38,.14)}
 .display-wrap{background:linear-gradient(180deg,#fdf8ee,#f6ead6);color:var(--ink)}
 ::-webkit-scrollbar-thumb{background:#cbb28a;border-color:var(--bg)}
+.nav-badge{background:#e0a23e;color:#241a08;font-weight:800;border-radius:999px;padding:.05rem .5rem;font-size:.8rem;margin-left:auto}
+.online-link-card{border:1px solid rgba(160,110,40,.45)}

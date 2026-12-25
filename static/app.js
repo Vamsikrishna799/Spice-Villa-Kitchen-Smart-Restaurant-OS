@@ -439,6 +439,7 @@ async function logout() {
 const NAV = [
   ["dashboard", "home", "Home", ["Admin","Manager","Cashier","Waiter","Kitchen"]],
   ["orders", "orders", "Orders", ["Admin","Manager","Cashier","Waiter"]],
+  ["onlineorders", "bell", "Online Orders", ["Admin","Manager","Cashier"]],
   ["neworder", "plus", "New Order", ["Admin","Manager","Cashier","Waiter"]],
   ["kitchen", "kitchen", "Kitchen", ["Admin","Manager","Kitchen"]],
   ["tables", "tables", "Tables", ["Admin","Manager","Cashier","Waiter"]],
@@ -461,7 +462,7 @@ function appShell(screen) {
       <div class="brand"><div class="logo-badge small">SV</div>
         <div><b>${esc(S.restaurant.name)}</b><span class="small">${esc(S.staff.name)} · ${esc(role)}</span></div></div>
       <div class="nav-label">Restaurant</div>
-      ${nav.map(n => `<button class="nav-item ${n[0] === screen ? "active" : ""}" onclick="appShell('${n[0]}')">${icon(n[1])} ${n[2]}</button>`).join("")}
+      ${nav.map(n => `<button class="nav-item ${n[0] === screen ? "active" : ""}" onclick="appShell('${n[0]}')">${icon(n[1])} ${n[2]}${n[0]==="onlineorders" ? ' <span class="nav-badge" id="online-badge" style="display:none"></span>' : ""}</button>`).join("")}
       <div class="nav-label">Account</div>
       <button class="nav-item" onclick="changePinModal()">${icon("key")} Change PIN</button>
       <button class="nav-item" onclick="logout()">${icon("lock")} Lock / Sign out</button>
@@ -483,10 +484,10 @@ function appShell(screen) {
         <span class="ic">${icon(n[1])}</span>${n[2]}</button>`).join("")}
     </nav>
   </div>`;
-  startClock();
+  startClock(); updateOnlineBadge();
   const el = $("#screen"); loading(el);
   ({dashboard: scrDashboard, orders: scrOrders, neworder: scrNewOrder, kitchen: scrKitchen,
-    tables: scrTables, menu: scrMenu, reservations: scrReservations, staff: scrStaff,
+    onlineorders: scrOnlineOrders, tables: scrTables, menu: scrMenu, reservations: scrReservations, staff: scrStaff,
     attendance: scrAttendance, reports: scrReports, payments: scrPayments,
     settings: scrSettings}[screen] || scrDashboard)(el)
     .catch(e => { el.innerHTML = errBox(e); });
@@ -534,8 +535,8 @@ async function scrDashboard(el) {
   el.innerHTML = `<div class="hero"><p class="tagline" style="margin:0 0 .3rem">${esc(S.restaurant.name)}</p>
     <h1 id="dash-greeting">${greeting()}, ${esc(d.name)}</h1>
     <div class="sub">${esc(S.staff.role)} · <span class="live-clock"></span></div></div>
-    <div class="card spread"><div><b>Online orders</b>
-      <div class="small muted">${d.online_on ? "Customers can order online" : "Online ordering is closed"}</div></div>
+    <div class="card spread"><div><b>Online orders ${d.online_on ? "🟢 ON" : "🔴 OFF"}</b>
+      <div class="small muted">${d.online_on ? "Customers can order online — orders come to Online Orders" : "Online ordering is closed — turn ON to accept orders"}</div></div>
       ${S.staff.role === "Admin"
         ? `<label class="switch"><input type="checkbox" ${d.online_on ? "checked" : ""}
              onchange="toggleOnline(this.checked)"><span class="track"></span></label>`
@@ -555,6 +556,7 @@ async function scrDashboard(el) {
       ${["Admin","Manager","Kitchen"].includes(S.staff.role)
         ? `<button class="btn secondary" onclick="appShell('kitchen')">${icon("kitchen")} Kitchen</button>` : ""}
     </div>
+    ${["Admin","Manager","Cashier"].includes(S.staff.role) ? orderLinkCard() : ""}
     <p class="small muted" style="margin-top:1.2rem">Customer links —
       Order: <a href="/order/${S.code}" target="_blank">/order/${S.code}</a> ·
       Book table: <a href="/book/${S.code}" target="_blank">/book/${S.code}</a> ·
@@ -567,6 +569,47 @@ async function toggleOnline(on) {
 }
 
 let orderFilter = "";
+async function updateOnlineBadge() {
+  try { const d = await GET("/api/dashboard"); const b = $("#online-badge");
+    if (b && d.pending_confirmation) { b.textContent = d.pending_confirmation; b.style.display = ""; }
+  } catch {}
+}
+function orderLinkCard() {
+  const url = location.origin + "/order/" + S.code;
+  return `<div class="card online-link-card"><h2>📱 Customer online order link</h2>
+    <p class="small muted">Share this link / QR with customers. Their orders arrive in <b>Online Orders</b> for confirmation.</p>
+    <div class="row"><input readonly value="${url}" onclick="this.select()" style="flex:1;min-width:200px;margin:0">
+    <button class="btn secondary" onclick="copyOrderLink()">Copy link</button>
+    <button class="btn" onclick="shareOrderLink()">Share</button></div>
+    <div class="center" style="margin-top:.8rem"><img src="/api/qr?data=${encodeURIComponent(url)}" width="170" alt="Online order QR">
+    <div class="small muted">Scan to order online</div></div></div>`;
+}
+async function copyOrderLink() {
+  const url = location.origin + "/order/" + S.code;
+  try { await navigator.clipboard.writeText(url); toast("Order link copied ✓"); }
+  catch { toast(url); }
+}
+async function shareOrderLink() {
+  const url = location.origin + "/order/" + S.code;
+  if (navigator.share) { try { await navigator.share({title: S.restaurant.name, text: "Order online from " + S.restaurant.name, url}); } catch {} }
+  else copyOrderLink();
+}
+async function scrOnlineOrders(el) {
+  const orders = (await GET("/api/orders")).filter(o => String(o.type).startsWith("online"));
+  const pending = orders.filter(o => o.status === "pending_confirmation");
+  el.innerHTML = `<h1>Online Orders ${pending.length ? `<span class="badge warn">${pending.length} to confirm</span>` : ""}</h1>
+    <p class="muted">Orders customers placed online. Confirm by call/WhatsApp first — kitchen starts only after you confirm.</p>
+    ${orderLinkCard()}
+    ${orders.length ? orders.map(o => `
+      <div class="card clickable" onclick="orderDetail(${o.id})">
+        <div class="spread"><span class="order-code">${esc(o.code)}</span>${statusBadge(o.status)}</div>
+        <div class="small muted">Token ${o.token} · ${esc(o.type)}${o.customer_name ? " · " + esc(o.customer_name) : ""}${o.phone ? " · " + esc(o.phone) : ""} · ${esc(fmtIST(o.created))}</div>
+        <div class="small">${o.items.map(i => `${i.qty}× ${esc(i.name)}`).join(", ")}</div>
+        ${o.status === "pending_confirmation" ? `<div class="small" style="color:var(--warn);margin-top:.35rem"><b>Tap to call/WhatsApp and confirm →</b></div>` : ""}
+        ${o.total !== undefined ? `<div class="spread" style="margin-top:.4rem"><span>Total <b>${inr(o.total)}</b></span><span>Balance <b>${inr(o.balance)}</b></span></div>` : ""}
+      </div>`).join("")
+    : `<div class="empty"><span class="big">${icon("bell")}</span>No online orders yet.<br><span class="small">Share the order link above with customers.</span></div>`}`;
+}
 async function scrOrders(el) {
   const orders = await GET("/api/orders" + (orderFilter ? `?status=${orderFilter}` : ""));
   const filters = ["", "pending_confirmation", "new", "preparing", "ready", "served", "billed", "paid"];
@@ -1294,12 +1337,13 @@ async function scrSettings(el) {
       ${s.upi_id ? `<p class="small muted">✓ Customers pay to <b>${esc(s.name)}</b> · ${esc(s.upi_id)}. The app never holds your money.</p>`
                  : `<div class="error-box">UPI not set — QR payment will not work until you add your UPI ID here.</div>`}
       <label>GST %</label><input id="set-gst" type="number" step="0.01" value="${s.gst_percent}">
-      <div class="spread"><div><b>Online orders</b>
-        <div class="small muted">Turn OFF to stop accepting online orders</div></div>
+      <div class="spread"><div><b>Online orders ON/OFF</b>
+        <div class="small muted">ON = customers can order online. OFF = stop accepting online orders.</div></div>
         <label class="switch"><input type="checkbox" id="set-online" ${s.online_on ? "checked" : ""}>
         <span class="track"></span></label></div>
       <button class="btn" style="margin-top:1rem" onclick="saveSettings()">Save settings</button>
     </div>
+    ${orderLinkCard()}
     <div class="card"><h2>Customer links</h2>
       <p>Online order: <a href="/order/${S.code}" target="_blank">/order/${S.code}</a><br>
       Book a table: <a href="/book/${S.code}" target="_blank">/book/${S.code}</a><br>
