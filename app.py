@@ -1,0 +1,1076 @@
+#!/usr/bin/env python3
+"""Spice Villa's Kitchen — Smart Restaurant OS. FastAPI + SQLite + PWA frontend."""
+import csv, hashlib, hmac, io, os, re, secrets, sqlite3, threading, time
+from datetime import datetime, date, timedelta
+from pathlib import Path
+
+import qrcode
+from fastapi import FastAPI, Request, HTTPException, Depends
+from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+BASE = Path(__file__).parent
+DB = os.environ.get("SPICE_DB", str(BASE / "spice_villa.db"))
+app = FastAPI(title="Spice Villa's Kitchen", docs_url=None, redoc_url=None, openapi_url=None)
+
+# ---------- security middleware ----------
+@app.middleware("http")
+async def security_middleware(req, call_next):
+    if int(req.headers.get("content-length") or 0) > 1_000_000:
+        return JSONResponse({"detail": "Request too large"}, status_code=413)
+    try:
+        resp = await call_next(req)
+    except Exception:
+        return JSONResponse({"detail": "Something went wrong. Please try again."}, status_code=500)
+    resp.headers["X-Content-Type-Options"] = "nosniff"
+    resp.headers["X-Frame-Options"] = "DENY"
+    resp.headers["Referrer-Policy"] = "no-referrer"
+    resp.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
+    resp.headers["Content-Security-Policy"] = (
+        "default-src 'self'; script-src 'self' 'unsafe-inline'; "
+        "style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; "
+        "connect-src 'self'; font-src 'self'; frame-ancestors 'none'; "
+        "base-uri 'self'; form-action 'self'")
+    if req.url.path.startswith("/api/"):
+        resp.headers["Cache-Control"] = "no-store"
+    return resp
+
+@app.exception_handler(Exception)
+async def unhandled(req, exc):
+    return JSONResponse({"detail": "Something went wrong. Please try again."}, status_code=500)
+
+# simple in-memory rate limiter (per IP + key); resets on restart, PIN lockout is in DB
+_rl = {}; _rl_lock = threading.Lock()
+def rate_limit(req, key, limit, window=300):
+    ip = req.client.host if req.client else "?"
+    k = f"{ip}:{key}"; t = time.time()
+    with _rl_lock:
+        hits = [x for x in _rl.get(k, []) if t - x < window]
+        if len(hits) >= limit:
+            raise HTTPException(429, "Too many attempts. Please wait a few minutes and try again.")
+        hits.append(t); _rl[k] = hits
+
+def mask_phone(phone):
+    """Customer privacy: show only last 4 digits, e.g. ••••••3210."""
+    d = re.sub(r"\D", "", str(phone or ""))
+    if not d: return ""
+    return "•" * max(len(d) - 4, 2) + d[-4:] if len(d) > 4 else "••••"
+
+def clean(v, maxlen):
+    return str(v or "").strip()[:maxlen]
+
+# ---------- helpers ----------
+def db():
+    c = sqlite3.connect(DB, timeout=30); c.row_factory = sqlite3.Row
+    c.execute("PRAGMA foreign_keys=ON")
+    c.execute("PRAGMA journal_mode=WAL")
+    c.execute("PRAGMA busy_timeout=30000")
+    c.execute("PRAGMA synchronous=NORMAL")
+    return c
+
+def now(): return datetime.now().isoformat(timespec="seconds")
+def today(): return date.today().isoformat()
+
+def hash_secret(s: str) -> str:
+    salt = secrets.token_hex(16)
+    dk = hashlib.pbkdf2_hmac("sha256", s.encode(), bytes.fromhex(salt), 120_000)
+    return f"{salt}${dk.hex()}"
+
+def verify(s: str, stored: str) -> bool:
+    try:
+        salt, h = stored.split("$")
+        dk = hashlib.pbkdf2_hmac("sha256", s.encode(), bytes.fromhex(salt), 120_000)
+        return hmac.compare_digest(dk.hex(), h)
+    except Exception:
+        return False
+
+def rows(cur): return [dict(r) for r in cur.fetchall()]
+def one(cur):
+    r = cur.fetchone(); return dict(r) if r else None
+
+def audit(c, rid, actor, action):
+    c.execute("INSERT INTO audit(restaurant_id,actor,action,created) VALUES(?,?,?,?)",
+              (rid, actor, action, now()))
+
+def next_counter(c, rid, kind):
+    c.execute("INSERT INTO counters(restaurant_id,kind,value) VALUES(?,?,1) "
+              "ON CONFLICT(restaurant_id,kind) DO UPDATE SET value=value+1", (rid, kind))
+    return c.execute("SELECT value FROM counters WHERE restaurant_id=? AND kind=?",
+                     (rid, kind)).fetchone()[0]
+
+# ---------- schema + seed ----------
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS owners(id INTEGER PRIMARY KEY, username TEXT UNIQUE, pass_hash TEXT, must_change INT DEFAULT 1, recovery_hash TEXT DEFAULT '');
+CREATE TABLE IF NOT EXISTS restaurants(id INTEGER PRIMARY KEY, code TEXT UNIQUE, name TEXT, passcode_hash TEXT,
+  location TEXT DEFAULT '', phone TEXT DEFAULT '', upi_id TEXT DEFAULT '', gst_percent REAL DEFAULT 5,
+  online_on INT DEFAULT 1, active INT DEFAULT 1, created TEXT);
+CREATE TABLE IF NOT EXISTS staff(id INTEGER PRIMARY KEY, restaurant_id INT, name TEXT, role TEXT, shift TEXT,
+  pin_hash TEXT, must_change INT DEFAULT 1, failed INT DEFAULT 0, locked_until TEXT, active INT DEFAULT 1);
+CREATE TABLE IF NOT EXISTS menu_items(id INTEGER PRIMARY KEY, restaurant_id INT, name TEXT, category TEXT,
+  price REAL, veg INT DEFAULT 1, available INT DEFAULT 1, stock INT DEFAULT 50);
+CREATE TABLE IF NOT EXISTS tables_(id INTEGER PRIMARY KEY, restaurant_id INT, name TEXT, seats INT DEFAULT 4, status TEXT DEFAULT 'free');
+CREATE TABLE IF NOT EXISTS orders(id INTEGER PRIMARY KEY, restaurant_id INT, code TEXT, token INT, type TEXT,
+  table_id INT, waiter_id INT, customer_name TEXT DEFAULT '', phone TEXT DEFAULT '', address TEXT DEFAULT '',
+  status TEXT DEFAULT 'new', discount_percent REAL DEFAULT 0, created TEXT);
+CREATE TABLE IF NOT EXISTS kitchen_tickets(id INTEGER PRIMARY KEY, restaurant_id INT, order_id INT,
+  status TEXT DEFAULT 'pending', created TEXT);
+CREATE TABLE IF NOT EXISTS order_items(id INTEGER PRIMARY KEY, order_id INT, menu_item_id INT, name TEXT,
+  price REAL, qty INT, note TEXT DEFAULT '', ticket_id INT);
+CREATE TABLE IF NOT EXISTS payments(id INTEGER PRIMARY KEY, restaurant_id INT, order_id INT, amount REAL,
+  method TEXT, by_staff TEXT DEFAULT '', created TEXT);
+CREATE TABLE IF NOT EXISTS reservations(id INTEGER PRIMARY KEY, restaurant_id INT, code TEXT, name TEXT, phone TEXT,
+  rdate TEXT, rtime TEXT, guests INT, table_id INT, status TEXT DEFAULT 'booked', created TEXT);
+CREATE TABLE IF NOT EXISTS attendance(id INTEGER PRIMARY KEY, restaurant_id INT, staff_id INT, adate TEXT,
+  checkin TEXT, checkout TEXT);
+CREATE TABLE IF NOT EXISTS notifications(id INTEGER PRIMARY KEY, restaurant_id INT, staff_id INT, message TEXT,
+  is_read INT DEFAULT 0, created TEXT);
+CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY, restaurant_id INT, actor TEXT, action TEXT, created TEXT);
+CREATE TABLE IF NOT EXISTS display_state(restaurant_id INT PRIMARY KEY, order_id INT, amount REAL,
+  qr_payload TEXT, updated TEXT);
+CREATE TABLE IF NOT EXISTS counters(restaurant_id INT, kind TEXT, value INT, PRIMARY KEY(restaurant_id,kind));
+CREATE TABLE IF NOT EXISTS sessions(token TEXT PRIMARY KEY, kind TEXT, owner_id INT, staff_id INT,
+  restaurant_id INT, expires TEXT);
+"""
+
+MENU = [
+ ("Hyderabadi Chicken Biryani","Biryani",460,0),("Mutton Biryani","Biryani",560,0),
+ ("Veg Biryani","Biryani",280,1),("Egg Biryani","Biryani",320,0),("Family Chicken Biryani","Biryani",899,0),
+ ("Paneer Tikka","Starters",320,1),("Chicken 65","Starters",340,0),("Apollo Fish","Starters",420,0),
+ ("Crispy Corn","Starters",240,1),("Gobi Manchuria","Starters",220,1),
+ ("Butter Chicken","Main Course",420,0),("Paneer Butter Masala","Main Course",340,1),
+ ("Dal Tadka","Main Course",260,1),("Chicken Curry","Main Course",380,0),("Mutton Rogan Josh","Main Course",520,0),
+ ("Butter Naan","Breads",60,1),("Garlic Naan","Breads",80,1),("Rumali Roti","Breads",50,1),
+ ("Jeera Rice","Rice",220,1),("Curd Rice","Rice",180,1),
+ ("Gulab Jamun (4 pc)","Desserts",140,1),("Double Ka Meetha","Desserts",160,1),
+ ("Sweet Lassi","Beverages",120,1),
+]
+STAFF = [("Vamsi","Admin","Flexible","1111"),("Krishna","Manager","Flexible","2222"),
+ ("Rohit Yalla","Cashier","Morning","3333"),("Gowtham","Cashier","Flexible","3334"),
+ ("Vikram Singh","Waiter","Morning","4444"),("Sneha Kulkarni","Waiter","Evening","4445"),
+ ("Chef Siva","Kitchen","Morning","5555")]
+
+def seed():
+    c = db(); c.executescript(SCHEMA)
+    cols = [r[1] for r in c.execute("PRAGMA table_info(owners)")]
+    if "recovery_hash" not in cols:
+        c.execute("ALTER TABLE owners ADD COLUMN recovery_hash TEXT DEFAULT ''")
+    if not c.execute("SELECT id FROM owners").fetchone():
+        c.execute("INSERT INTO owners(username,pass_hash) VALUES('owner',?)", (hash_secret("owner123"),))
+    if not c.execute("SELECT id FROM restaurants").fetchone():
+        cur = c.execute("INSERT INTO restaurants(code,name,passcode_hash,location,phone,gst_percent,online_on,created)"
+                        " VALUES('SPICE',?,?,?,?,5,1,?)",
+                        ("Spice Villa's Kitchen", hash_secret("spice123"), "", "", now()))
+        rid = cur.lastrowid
+        for name, role, shift, pin in STAFF:
+            c.execute("INSERT INTO staff(restaurant_id,name,role,shift,pin_hash) VALUES(?,?,?,?,?)",
+                      (rid, name, role, shift, hash_secret(pin)))
+        for name, cat, price, veg in MENU:
+            c.execute("INSERT INTO menu_items(restaurant_id,name,category,price,veg) VALUES(?,?,?,?,?)",
+                      (rid, name, cat, price, veg))
+        for i in range(1, 13):
+            c.execute("INSERT INTO tables_(restaurant_id,name,seats) VALUES(?,?,?)",
+                      (rid, f"T{i}", 2 if i <= 4 else 4 if i <= 10 else 6))
+    c.commit(); c.close()
+
+seed()
+
+# ---------- auth ----------
+def make_session(c, kind, owner_id=None, staff_id=None, rid=None):
+    tok = secrets.token_urlsafe(32)
+    exp = (datetime.now() + timedelta(days=3)).isoformat(timespec="seconds")
+    c.execute("INSERT INTO sessions VALUES(?,?,?,?,?,?)", (tok, kind, owner_id, staff_id, rid, exp))
+    return tok
+
+def auth(req: Request):
+    tok = (req.headers.get("authorization") or "").replace("Bearer ", "")
+    if not tok: raise HTTPException(401, "Please sign in")
+    c = db(); s = one(c.execute("SELECT * FROM sessions WHERE token=?", (tok,)))
+    if not s or s["expires"] < now():
+        c.close(); raise HTTPException(401, "Session expired, sign in again")
+    s["_c"] = c; return s
+
+def staff_auth(req: Request):
+    s = auth(req)
+    if s["kind"] != "staff": s["_c"].close(); raise HTTPException(403, "Staff sign-in needed")
+    st = one(s["_c"].execute("SELECT * FROM staff WHERE id=? AND active=1", (s["staff_id"],)))
+    if not st: s["_c"].close(); raise HTTPException(403, "Staff account inactive")
+    s["staff"] = st; s["rid"] = st["restaurant_id"]; return s
+
+def owner_auth(req: Request):
+    s = auth(req)
+    if s["kind"] != "owner": s["_c"].close(); raise HTTPException(403, "Owner sign-in needed")
+    return s
+
+AMOUNT_ROLES = ("Admin", "Cashier")
+def require(s, *roles):
+    if s["staff"]["role"] not in roles:
+        raise HTTPException(403, "Your role cannot access this")
+
+def restaurant_by_code(c, code):
+    r = one(c.execute("SELECT * FROM restaurants WHERE code=?", (code.upper(),)))
+    if not r: raise HTTPException(404, "Restaurant not found. Check the code.")
+    if not r["active"]: raise HTTPException(403, "This restaurant is currently inactive")
+    return r
+
+def pub_restaurant(r):
+    return {k: r[k] for k in ("id","code","name","location","phone","gst_percent","online_on","active")}
+
+# ---------- models ----------
+class OwnerLogin(BaseModel): username: str = Field(max_length=60); password: str = Field(max_length=200)
+class OwnerPass(BaseModel): current: str; new: str
+class RestaurantIn(BaseModel):
+    code: str; name: str; passcode: str; location: str = ""; phone: str = ""; upi_id: str = ""
+class RestaurantEdit(BaseModel):
+    name: str = ""; location: str = ""; phone: str = ""; upi_id: str = ""
+    gst_percent: float = 5; online_on: int = 1; active: int = 1; passcode: str = ""
+class OpenRestaurant(BaseModel): code: str = Field(max_length=30); passcode: str = Field(max_length=100)
+class StaffLogin(BaseModel): code: str = Field(max_length=30); staff_id: int; pin: str = Field(max_length=10)
+class PinChange(BaseModel): current: str; new: str
+class StaffIn(BaseModel): name: str; role: str; shift: str = "Flexible"; pin: str = "1234"
+class MenuIn(BaseModel): name: str; category: str; price: float; veg: int = 1; available: int = 1; stock: int = 50
+class ItemIn(BaseModel): menu_item_id: int; qty: int = 1; note: str = ""
+class OrderIn(BaseModel):
+    type: str = "dinein"; table_id: int | None = None; waiter_id: int | None = None
+    customer_name: str = ""; phone: str = ""; address: str = ""; items: list[ItemIn] = []
+class StatusIn(BaseModel): status: str
+class AssignIn(BaseModel): waiter_id: int
+class DiscountIn(BaseModel): discount_percent: float
+class PayIn(BaseModel): amount: float; method: str = "cash"
+class PublicOrderIn(BaseModel):
+    customer_name: str; phone: str; type: str = "pickup"; address: str = ""; items: list[ItemIn]
+class ReservationIn(BaseModel):
+    name: str; phone: str; rdate: str; rtime: str; guests: int = 2; table_id: int | None = None
+class SettingsIn(BaseModel):
+    name: str = ""; location: str = ""; phone: str = ""; upi_id: str = ""
+    gst_percent: float = 5; online_on: int = 1
+
+# ---------- serializers ----------
+def order_dict(c, o, role, detail=False):
+    items = rows(c.execute("SELECT * FROM order_items WHERE order_id=? ORDER BY id", (o["id"],)))
+    d = dict(o)
+    if not (detail and role == "Admin"):
+        d["phone"] = mask_phone(d.get("phone"))
+    tbl = one(c.execute("SELECT name FROM tables_ WHERE id=?", (o["table_id"],))) if o["table_id"] else None
+    d["table_name"] = tbl["name"] if tbl else ""
+    w = one(c.execute("SELECT name FROM staff WHERE id=?", (o["waiter_id"],))) if o["waiter_id"] else None
+    d["waiter_name"] = w["name"] if w else ""
+    if role in AMOUNT_ROLES:
+        sub = round(sum(i["price"] * i["qty"] for i in items), 2)
+        disc = round(sub * o["discount_percent"] / 100, 2)
+        gstp = c.execute("SELECT gst_percent FROM restaurants WHERE id=?", (o["restaurant_id"],)).fetchone()[0]
+        gst = round((sub - disc) * gstp / 100, 2)
+        paid = c.execute("SELECT COALESCE(SUM(amount),0) FROM payments WHERE order_id=?", (o["id"],)).fetchone()[0]
+        d.update(subtotal=sub, discount=disc, gst=gst, gst_percent=gstp,
+                 total=round(sub - disc + gst, 2), paid=round(paid, 2),
+                 balance=round(sub - disc + gst - paid, 2))
+        d["payments"] = rows(c.execute(
+            "SELECT id,amount,method,by_staff,created FROM payments WHERE order_id=? ORDER BY id",
+            (o["id"],)))
+    else:
+        for i in items: i.pop("price", None)
+    d["items"] = items
+    return d
+
+def get_order(c, rid, oid):
+    o = one(c.execute("SELECT * FROM orders WHERE id=? AND restaurant_id=?", (oid, rid)))
+    if not o: raise HTTPException(404, "Order not found")
+    return o
+
+def add_items(c, rid, order, items, actor):
+    if not items: raise HTTPException(400, "Add at least one item")
+    if len(items) > 100: raise HTTPException(400, "Too many items in one order")
+    cur = c.execute("INSERT INTO kitchen_tickets(restaurant_id,order_id,created) VALUES(?,?,?)",
+                    (rid, order["id"], now())); tid = cur.lastrowid
+    for it in items:
+        m = one(c.execute("SELECT * FROM menu_items WHERE id=? AND restaurant_id=?", (it.menu_item_id, rid)))
+        if not m: raise HTTPException(400, "Menu item not found")
+        if not m["available"]: raise HTTPException(400, f"{m['name']} is not available")
+        if it.qty < 1 or it.qty > 200: raise HTTPException(400, "Quantity must be 1-200")
+        c.execute("INSERT INTO order_items(order_id,menu_item_id,name,price,qty,note,ticket_id) VALUES(?,?,?,?,?,?,?)",
+                  (order["id"], m["id"], m["name"], m["price"], it.qty, clean(it.note, 200), tid))
+        c.execute("UPDATE menu_items SET stock=MAX(stock-?,0) WHERE id=?", (it.qty, m["id"]))
+    audit(c, rid, actor, f"Items added to {order['code']} (ticket #{tid})")
+    return tid
+
+def create_order(c, rid, type_, table_id, waiter_id, name, phone, address, items, actor):
+    token = next_counter(c, rid, "token")
+    code = f"ORD-{datetime.now():%y%m%d}-{token:04d}"
+    cur = c.execute("INSERT INTO orders(restaurant_id,code,token,type,table_id,waiter_id,customer_name,phone,address,created)"
+                    " VALUES(?,?,?,?,?,?,?,?,?,?)",
+                    (rid, code, token, type_, table_id, waiter_id, clean(name, 80),
+                     clean(phone, 20), clean(address, 300), now()))
+    oid = cur.lastrowid
+    if table_id:
+        c.execute("UPDATE tables_ SET status='occupied' WHERE id=? AND restaurant_id=?", (table_id, rid))
+    o = get_order(c, rid, oid)
+    add_items(c, rid, o, items, actor)
+    audit(c, rid, actor, f"Order {code} created ({type_})")
+    return get_order(c, rid, oid)
+
+# ---------- owner ----------
+@app.post("/api/owner/login")
+def owner_login(body: OwnerLogin, req: Request):
+    rate_limit(req, "owner-login:" + body.username.strip().lower(), 20)
+    c = db(); o = one(c.execute("SELECT * FROM owners WHERE username=?", (body.username.strip(),)))
+    if not o or not verify(body.password, o["pass_hash"]):
+        c.close(); raise HTTPException(401, "Wrong username or password")
+    tok = make_session(c, "owner", owner_id=o["id"]); c.commit(); c.close()
+    return {"token": tok, "must_change": bool(o["must_change"])}
+
+@app.post("/api/owner/password")
+def owner_password(body: OwnerPass, req: Request):
+    s = owner_auth(req); c = s["_c"]
+    o = one(c.execute("SELECT * FROM owners WHERE id=?", (s["owner_id"],)))
+    if not verify(body.current, o["pass_hash"]): c.close(); raise HTTPException(401, "Current password is wrong")
+    if len(body.new) < 6: c.close(); raise HTTPException(400, "New password must be at least 6 characters")
+    c.execute("UPDATE owners SET pass_hash=?, must_change=0 WHERE id=?", (hash_secret(body.new), o["id"]))
+    c.commit(); c.close(); return {"ok": True}
+
+@app.post("/api/owner/recovery-code")
+def owner_recovery_code(req: Request):
+    """Generate a one-time recovery code (shown once, stored hashed)."""
+    s = owner_auth(req); c = s["_c"]
+    code = "-".join(secrets.token_hex(2).upper() for _ in range(4))  # XXXX-XXXX-XXXX-XXXX
+    c.execute("UPDATE owners SET recovery_hash=? WHERE id=?",
+              (hash_secret(code.replace("-", "")), s["owner_id"]))
+    c.commit(); c.close()
+    return {"recovery_code": code,
+            "note": "Write this down and keep it safe. It works once. Generating a new code cancels the old one."}
+
+class OwnerRecover(BaseModel):
+    username: str = Field(max_length=60); recovery_code: str = Field(max_length=40)
+    new_password: str = Field(max_length=200)
+@app.post("/api/owner/recover")
+def owner_recover(body: OwnerRecover, req: Request):
+    rate_limit(req, "owner-recover:" + body.username.strip().lower(), 10)
+    c = db(); o = one(c.execute("SELECT * FROM owners WHERE username=?", (body.username.strip(),)))
+    code = re.sub(r"[^A-Za-z0-9]", "", body.recovery_code).upper()
+    if not o or not o.get("recovery_hash") or not verify(code, o["recovery_hash"]):
+        c.close(); raise HTTPException(401, "Wrong username or recovery code")
+    if len(body.new_password) < 6:
+        c.close(); raise HTTPException(400, "New password must be at least 6 characters")
+    c.execute("UPDATE owners SET pass_hash=?, recovery_hash='', must_change=0 WHERE id=?",
+              (hash_secret(body.new_password), o["id"]))
+    c.execute("DELETE FROM sessions WHERE kind='owner' AND owner_id=?", (o["id"],))
+    c.commit(); c.close()
+    return {"ok": True, "note": "Password reset. Sign in and generate a new recovery code."}
+
+class PinResetIn(BaseModel): pin: str = ""
+@app.get("/api/owner/restaurants/{rid}/staff")
+def owner_staff_list(rid: int, req: Request):
+    s = owner_auth(req); c = s["_c"]
+    out = rows(c.execute("SELECT id,name,role,shift,active FROM staff WHERE restaurant_id=? ORDER BY id", (rid,)))
+    c.close(); return out
+
+@app.post("/api/owner/restaurants/{rid}/staff/{sid}/reset-pin")
+def owner_reset_pin(rid: int, sid: int, body: PinResetIn, req: Request):
+    """Owner resets any staff/Admin PIN (forgot-PIN recovery). Temporary, forced change."""
+    s = owner_auth(req); c = s["_c"]
+    st = one(c.execute("SELECT * FROM staff WHERE id=? AND restaurant_id=?", (sid, rid)))
+    if not st: c.close(); raise HTTPException(404, "Staff not found in this restaurant")
+    pin = body.pin.strip() or f"{secrets.randbelow(9000) + 1000}"
+    if not (pin.isdigit() and len(pin) == 4):
+        c.close(); raise HTTPException(400, "PIN must be exactly 4 digits")
+    c.execute("UPDATE staff SET pin_hash=?, must_change=1, failed=0, locked_until=NULL WHERE id=?",
+              (hash_secret(pin), sid))
+    c.execute("DELETE FROM sessions WHERE kind='staff' AND staff_id=?", (sid,))
+    audit(c, rid, "owner", f"PIN reset by owner for {st['name']} ({st['role']})")
+    c.commit(); c.close()
+    return {"ok": True, "staff": st["name"], "temporary_pin": pin,
+            "note": "Give this temporary PIN to them; they must change it on next login."}
+
+@app.get("/api/owner/restaurants")
+def owner_restaurants(req: Request):
+    s = owner_auth(req); c = s["_c"]
+    out = []
+    for r in rows(c.execute("SELECT * FROM restaurants ORDER BY id")):
+        d = pub_restaurant(r); d["upi_id"] = r["upi_id"]
+        d["staff_count"] = c.execute("SELECT COUNT(*) FROM staff WHERE restaurant_id=? AND active=1", (r["id"],)).fetchone()[0]
+        d["today_orders"] = c.execute("SELECT COUNT(*) FROM orders WHERE restaurant_id=? AND date(created)=?",
+                                       (r["id"], today())).fetchone()[0]
+        out.append(d)
+    c.close(); return out
+
+@app.post("/api/owner/restaurants")
+def owner_create(body: RestaurantIn, req: Request):
+    s = owner_auth(req); c = s["_c"]
+    code = body.code.strip().upper()
+    if len(code) < 3 or not code.isalnum():
+        c.close(); raise HTTPException(400, "Code must be at least 3 letters/numbers")
+    if c.execute("SELECT id FROM restaurants WHERE code=?", (code,)).fetchone():
+        c.close(); raise HTTPException(400, "That restaurant code is already used")
+    if len(body.passcode) < 4:
+        c.close(); raise HTTPException(400, "Passcode must be at least 4 characters")
+    cur = c.execute("INSERT INTO restaurants(code,name,passcode_hash,location,phone,upi_id,created) VALUES(?,?,?,?,?,?,?)",
+                    (code, body.name.strip(), hash_secret(body.passcode), body.location, body.phone, body.upi_id, now()))
+    rid = cur.lastrowid
+    c.execute("INSERT INTO staff(restaurant_id,name,role,shift,pin_hash) VALUES(?,?,?,?,?)",
+              (rid, "Admin", "Admin", "Flexible", hash_secret("1111")))
+    for name, cat, price, veg in MENU:
+        c.execute("INSERT INTO menu_items(restaurant_id,name,category,price,veg) VALUES(?,?,?,?,?)", (rid, name, cat, price, veg))
+    for i in range(1, 13):
+        c.execute("INSERT INTO tables_(restaurant_id,name,seats) VALUES(?,?,?)", (rid, f"T{i}", 4))
+    audit(c, rid, "owner", f"Restaurant {body.name} created")
+    c.commit(); c.close()
+    return {"ok": True, "code": code, "note": "Admin staff PIN is temporarily 1111 — change it after first login."}
+
+@app.put("/api/owner/restaurants/{rid}")
+def owner_edit(rid: int, body: RestaurantEdit, req: Request):
+    s = owner_auth(req); c = s["_c"]
+    r = one(c.execute("SELECT * FROM restaurants WHERE id=?", (rid,)))
+    if not r: c.close(); raise HTTPException(404, "Restaurant not found")
+    c.execute("UPDATE restaurants SET name=?,location=?,phone=?,upi_id=?,gst_percent=?,online_on=?,active=? WHERE id=?",
+              (body.name or r["name"], body.location, body.phone, body.upi_id,
+               body.gst_percent, body.online_on, body.active, rid))
+    if body.passcode:
+        if len(body.passcode) < 4: c.close(); raise HTTPException(400, "Passcode must be at least 4 characters")
+        c.execute("UPDATE restaurants SET passcode_hash=? WHERE id=?", (hash_secret(body.passcode), rid))
+    audit(c, rid, "owner", "Restaurant updated by owner")
+    c.commit(); c.close(); return {"ok": True}
+
+# ---------- restaurant open + staff login ----------
+@app.post("/api/open")
+def open_restaurant(body: OpenRestaurant, req: Request):
+    rate_limit(req, "open:" + body.code.strip().upper(), 30)
+    c = db(); r = restaurant_by_code(c, body.code)
+    if not verify(body.passcode, r["passcode_hash"]):
+        c.close(); raise HTTPException(401, "Wrong restaurant passcode")
+    staff = rows(c.execute("SELECT id,name,role,shift FROM staff WHERE restaurant_id=? AND active=1 ORDER BY id", (r["id"],)))
+    c.close(); return {"restaurant": pub_restaurant(r), "staff": staff}
+
+@app.post("/api/staff/login")
+def staff_login(body: StaffLogin, req: Request):
+    rate_limit(req, f"pin:{body.code.strip().upper()}:{body.staff_id}", 30)
+    c = db(); r = restaurant_by_code(c, body.code)
+    st = one(c.execute("SELECT * FROM staff WHERE id=? AND restaurant_id=? AND active=1", (body.staff_id, r["id"])))
+    if not st: c.close(); raise HTTPException(404, "Staff not found")
+    if st["locked_until"] and st["locked_until"] > now():
+        c.close(); raise HTTPException(423, "Locked after wrong PINs. Try again in 15 minutes.")
+    if not verify(body.pin, st["pin_hash"]):
+        failed = st["failed"] + 1
+        locked = (datetime.now() + timedelta(minutes=15)).isoformat(timespec="seconds") if failed >= 5 else None
+        c.execute("UPDATE staff SET failed=?, locked_until=? WHERE id=?", (failed, locked, st["id"]))
+        c.commit(); c.close()
+        raise HTTPException(401, "Wrong PIN" + (" — locked for 15 minutes" if locked else ""))
+    c.execute("UPDATE staff SET failed=0, locked_until=NULL WHERE id=?", (st["id"],))
+    tok = make_session(c, "staff", staff_id=st["id"], rid=r["id"])
+    audit(c, r["id"], st["name"], "Signed in"); c.commit(); c.close()
+    return {"token": tok, "staff": {k: st[k] for k in ("id","name","role","shift")},
+            "restaurant": pub_restaurant(r), "must_change": bool(st["must_change"])}
+
+@app.post("/api/staff/pin")
+def change_pin(body: PinChange, req: Request):
+    s = staff_auth(req); c = s["_c"]; st = s["staff"]
+    if not verify(body.current, st["pin_hash"]): c.close(); raise HTTPException(401, "Current PIN is wrong")
+    if not (body.new.isdigit() and len(body.new) == 4):
+        c.close(); raise HTTPException(400, "New PIN must be exactly 4 digits")
+    c.execute("UPDATE staff SET pin_hash=?, must_change=0 WHERE id=?", (hash_secret(body.new), st["id"]))
+    c.commit(); c.close(); return {"ok": True}
+
+@app.post("/api/logout")
+def logout(req: Request):
+    tok = (req.headers.get("authorization") or "").replace("Bearer ", "")
+    c = db(); c.execute("DELETE FROM sessions WHERE token=?", (tok,)); c.commit(); c.close()
+    return {"ok": True}
+
+# ---------- dashboard / menu / tables ----------
+@app.get("/api/dashboard")
+def dashboard(req: Request):
+    s = staff_auth(req); c = s["_c"]; rid, role = s["rid"], s["staff"]["role"]
+    d = {"role": role, "name": s["staff"]["name"]}
+    d["active_orders"] = c.execute("SELECT COUNT(*) FROM orders WHERE restaurant_id=? AND status NOT IN ('paid','cancelled')", (rid,)).fetchone()[0]
+    d["kitchen_pending"] = c.execute("SELECT COUNT(*) FROM kitchen_tickets WHERE restaurant_id=? AND status IN ('pending','preparing')", (rid,)).fetchone()[0]
+    d["tables_free"] = c.execute("SELECT COUNT(*) FROM tables_ WHERE restaurant_id=? AND status='free'", (rid,)).fetchone()[0]
+    d["today_reservations"] = c.execute("SELECT COUNT(*) FROM reservations WHERE restaurant_id=? AND rdate=? AND status='booked'", (rid, today())).fetchone()[0]
+    r = one(c.execute("SELECT online_on FROM restaurants WHERE id=?", (rid,))); d["online_on"] = r["online_on"]
+    if role in AMOUNT_ROLES:
+        d["today_amount"] = round(c.execute(
+            "SELECT COALESCE(SUM(amount),0) FROM payments WHERE restaurant_id=? AND date(created)=?",
+            (rid, today())).fetchone()[0], 2)
+        d["today_orders"] = c.execute("SELECT COUNT(*) FROM orders WHERE restaurant_id=? AND date(created)=?", (rid, today())).fetchone()[0]
+    if role == "Waiter":
+        d["my_orders"] = c.execute("SELECT COUNT(*) FROM orders WHERE restaurant_id=? AND waiter_id=? AND status NOT IN ('paid','cancelled')",
+                                   (rid, s["staff"]["id"])).fetchone()[0]
+        d["unread"] = c.execute("SELECT COUNT(*) FROM notifications WHERE staff_id=? AND is_read=0", (s["staff"]["id"],)).fetchone()[0]
+    c.close(); return d
+
+@app.get("/api/menu")
+def get_menu(req: Request):
+    s = staff_auth(req); c = s["_c"]
+    out = rows(c.execute("SELECT * FROM menu_items WHERE restaurant_id=? ORDER BY category,name", (s["rid"],)))
+    if s["staff"]["role"] == "Kitchen":
+        for m in out: m.pop("price", None)
+    c.close(); return out
+
+@app.post("/api/menu")
+def add_menu(body: MenuIn, req: Request):
+    s = staff_auth(req); require(s, "Admin", "Manager"); c = s["_c"]
+    if not body.name.strip() or not (0 <= body.price <= 100000):
+        c.close(); raise HTTPException(400, "Enter a valid item name and price")
+    cur = c.execute("INSERT INTO menu_items(restaurant_id,name,category,price,veg,available,stock) VALUES(?,?,?,?,?,?,?)",
+                    (s["rid"], clean(body.name, 80), clean(body.category, 40), body.price, body.veg, body.available, max(0, min(body.stock, 100000))))
+    audit(c, s["rid"], s["staff"]["name"], f"Menu item added: {body.name}")
+    c.commit(); c.close(); return {"ok": True, "id": cur.lastrowid}
+
+@app.put("/api/menu/{mid}")
+def edit_menu(mid: int, body: MenuIn, req: Request):
+    s = staff_auth(req); require(s, "Admin", "Manager"); c = s["_c"]
+    cur = c.execute("UPDATE menu_items SET name=?,category=?,price=?,veg=?,available=?,stock=? WHERE id=? AND restaurant_id=?",
+                    (body.name.strip(), body.category.strip(), body.price, body.veg, body.available, body.stock, mid, s["rid"]))
+    if cur.rowcount == 0: c.close(); raise HTTPException(404, "Menu item not found")
+    c.commit(); c.close(); return {"ok": True}
+
+@app.delete("/api/menu/{mid}")
+def del_menu(mid: int, req: Request):
+    s = staff_auth(req); require(s, "Admin"); c = s["_c"]
+    c.execute("DELETE FROM menu_items WHERE id=? AND restaurant_id=?", (mid, s["rid"]))
+    c.commit(); c.close(); return {"ok": True}
+
+@app.get("/api/tables")
+def get_tables(req: Request):
+    s = staff_auth(req); c = s["_c"]
+    out = rows(c.execute("SELECT * FROM tables_ WHERE restaurant_id=? ORDER BY id", (s["rid"],)))
+    for t in out:
+        o = one(c.execute("SELECT id,code,status,waiter_id FROM orders WHERE restaurant_id=? AND table_id=? "
+                          "AND status NOT IN ('paid','cancelled') ORDER BY id DESC", (s["rid"], t["id"])))
+        t["order"] = o
+    c.close(); return out
+
+@app.post("/api/tables/{tid}/free")
+def free_table(tid: int, req: Request):
+    s = staff_auth(req); require(s, "Admin", "Manager", "Cashier", "Waiter"); c = s["_c"]
+    c.execute("UPDATE tables_ SET status='free' WHERE id=? AND restaurant_id=?", (tid, s["rid"]))
+    c.commit(); c.close(); return {"ok": True}
+
+# ---------- orders ----------
+@app.get("/api/orders")
+def list_orders(req: Request, status: str = ""):
+    s = staff_auth(req); require(s, "Admin", "Manager", "Cashier", "Waiter"); c = s["_c"]
+    q = "SELECT * FROM orders WHERE restaurant_id=?"; args = [s["rid"]]
+    if s["staff"]["role"] == "Waiter":
+        q += " AND waiter_id=?"; args.append(s["staff"]["id"])
+    if status: q += " AND status=?"; args.append(status)
+    q += " ORDER BY id DESC LIMIT 200"
+    out = [order_dict(c, o, s["staff"]["role"]) for o in rows(c.execute(q, args))]
+    c.close(); return out
+
+@app.post("/api/orders")
+def new_order(body: OrderIn, req: Request):
+    s = staff_auth(req); require(s, "Admin", "Manager", "Cashier", "Waiter"); c = s["_c"]
+    waiter_id = body.waiter_id
+    if s["staff"]["role"] == "Waiter": waiter_id = s["staff"]["id"]
+    if body.table_id and not one(c.execute("SELECT id FROM tables_ WHERE id=? AND restaurant_id=?", (body.table_id, s["rid"]))):
+        c.close(); raise HTTPException(400, "Table not found")
+    try:
+        o = create_order(c, s["rid"], body.type, body.table_id, waiter_id,
+                         body.customer_name, body.phone, body.address, body.items, s["staff"]["name"])
+    except HTTPException:
+        c.rollback(); c.close(); raise
+    d = order_dict(c, o, s["staff"]["role"]); c.commit(); c.close(); return d
+
+@app.get("/api/orders/{oid}")
+def one_order(oid: int, req: Request):
+    s = staff_auth(req); require(s, "Admin", "Manager", "Cashier", "Waiter"); c = s["_c"]
+    o = get_order(c, s["rid"], oid)
+    if s["staff"]["role"] == "Waiter" and o["waiter_id"] != s["staff"]["id"]:
+        c.close(); raise HTTPException(403, "This order is assigned to another waiter")
+    d = order_dict(c, o, s["staff"]["role"], detail=True); c.close(); return d
+
+@app.post("/api/orders/{oid}/items")
+def add_order_items(oid: int, items: list[ItemIn], req: Request):
+    s = staff_auth(req); require(s, "Admin", "Manager", "Cashier", "Waiter"); c = s["_c"]
+    o = get_order(c, s["rid"], oid)
+    if o["status"] in ("paid", "cancelled"): c.close(); raise HTTPException(400, "Order is closed")
+    if s["staff"]["role"] == "Waiter" and o["waiter_id"] != s["staff"]["id"]:
+        c.close(); raise HTTPException(403, "This order is assigned to another waiter")
+    try:
+        tid = add_items(c, s["rid"], o, items, s["staff"]["name"])
+    except HTTPException:
+        c.rollback(); c.close(); raise
+    if o["status"] in ("ready", "served"):
+        c.execute("UPDATE orders SET status='preparing' WHERE id=?", (oid,))
+    d = order_dict(c, get_order(c, s["rid"], oid), s["staff"]["role"])
+    d["new_ticket_id"] = tid; c.commit(); c.close(); return d
+
+@app.post("/api/orders/{oid}/status")
+def order_status(oid: int, body: StatusIn, req: Request):
+    s = staff_auth(req); require(s, "Admin", "Manager", "Cashier", "Waiter"); c = s["_c"]
+    o = get_order(c, s["rid"], oid)
+    if body.status not in ("new","preparing","ready","served","billed","cancelled"):
+        c.close(); raise HTTPException(400, "Invalid status")
+    if s["staff"]["role"] == "Waiter" and o["waiter_id"] != s["staff"]["id"]:
+        c.close(); raise HTTPException(403, "This order is assigned to another waiter")
+    c.execute("UPDATE orders SET status=? WHERE id=?", (body.status, oid))
+    if body.status == "cancelled" and o["table_id"]:
+        c.execute("UPDATE tables_ SET status='free' WHERE id=?", (o["table_id"],))
+    audit(c, s["rid"], s["staff"]["name"], f"{o['code']} -> {body.status}")
+    c.commit(); c.close(); return {"ok": True}
+
+@app.post("/api/orders/{oid}/assign")
+def assign_waiter(oid: int, body: AssignIn, req: Request):
+    s = staff_auth(req); require(s, "Admin", "Manager", "Cashier"); c = s["_c"]
+    o = get_order(c, s["rid"], oid)
+    w = one(c.execute("SELECT * FROM staff WHERE id=? AND restaurant_id=? AND role='Waiter' AND active=1",
+                      (body.waiter_id, s["rid"])))
+    if not w: c.close(); raise HTTPException(400, "Waiter not found")
+    c.execute("UPDATE orders SET waiter_id=? WHERE id=?", (w["id"], oid))
+    c.execute("INSERT INTO notifications(restaurant_id,staff_id,message,created) VALUES(?,?,?,?)",
+              (s["rid"], w["id"], f"Order {o['code']} assigned to you", now()))
+    c.commit(); c.close(); return {"ok": True}
+
+@app.post("/api/orders/{oid}/discount")
+def set_discount(oid: int, body: DiscountIn, req: Request):
+    s = staff_auth(req); require(s, "Admin", "Cashier"); c = s["_c"]
+    o = get_order(c, s["rid"], oid)
+    if not 0 <= body.discount_percent <= 100:
+        c.close(); raise HTTPException(400, "Discount must be 0-100%")
+    c.execute("UPDATE orders SET discount_percent=? WHERE id=?", (body.discount_percent, oid))
+    d = order_dict(c, get_order(c, s["rid"], oid), s["staff"]["role"])
+    c.commit(); c.close(); return d
+
+def upi_payload(c, rid, amount, code):
+    r = one(c.execute("SELECT name,upi_id FROM restaurants WHERE id=?", (rid,)))
+    if not r["upi_id"]: return ""
+    from urllib.parse import quote
+    return (f"upi://pay?pa={quote(r['upi_id'])}&pn={quote(r['name'])}"
+            f"&am={amount:.2f}&cu=INR&tn={quote(code)}")
+
+@app.post("/api/orders/{oid}/display")
+def send_display(oid: int, req: Request):
+    s = staff_auth(req); require(s, "Admin", "Cashier"); c = s["_c"]
+    o = get_order(c, s["rid"], oid); d = order_dict(c, o, s["staff"]["role"])
+    payload = upi_payload(c, s["rid"], d["balance"], o["code"])
+    if not payload:
+        c.close(); raise HTTPException(400, "UPI not set — Admin: add your UPI ID in Settings so payment goes to your account")
+    c.execute("INSERT INTO display_state VALUES(?,?,?,?,?) ON CONFLICT(restaurant_id) DO UPDATE SET "
+              "order_id=excluded.order_id, amount=excluded.amount, qr_payload=excluded.qr_payload, updated=excluded.updated",
+              (s["rid"], oid, d["balance"], payload, now()))
+    c.execute("UPDATE orders SET status='billed' WHERE id=? AND status NOT IN ('paid','cancelled')", (oid,))
+    r = one(c.execute("SELECT name,upi_id FROM restaurants WHERE id=?", (s["rid"],)))
+    c.commit(); c.close()
+    return {"ok": True, "amount": d["balance"], "qr_payload": payload,
+            "payee_name": r["name"], "upi_id": r["upi_id"]}
+
+@app.post("/api/orders/{oid}/pay")
+def pay_order(oid: int, body: PayIn, req: Request):
+    s = staff_auth(req); require(s, "Admin", "Cashier"); c = s["_c"]
+    o = get_order(c, s["rid"], oid); d = order_dict(c, o, s["staff"]["role"])
+    if body.amount <= 0 or body.amount > 1000000: c.close(); raise HTTPException(400, "Enter a valid amount")
+    if body.method not in ("cash", "upi", "card"): c.close(); raise HTTPException(400, "Invalid method")
+    c.execute("INSERT INTO payments(restaurant_id,order_id,amount,method,by_staff,created) VALUES(?,?,?,?,?,?)",
+              (s["rid"], oid, round(body.amount, 2), body.method, s["staff"]["name"], now()))
+    d2 = order_dict(c, o, s["staff"]["role"])
+    if d2["balance"] <= 0.01:
+        c.execute("UPDATE orders SET status='paid' WHERE id=?", (oid,))
+        if o["table_id"]: c.execute("UPDATE tables_ SET status='free' WHERE id=?", (o["table_id"],))
+        c.execute("DELETE FROM display_state WHERE restaurant_id=? AND order_id=?", (s["rid"], oid))
+    audit(c, s["rid"], s["staff"]["name"], f"Payment ₹{body.amount} ({body.method}) for {o['code']}")
+    c.commit(); c.close(); return d2
+
+# ---------- kitchen ----------
+@app.get("/api/kitchen")
+def kitchen(req: Request):
+    s = staff_auth(req); require(s, "Kitchen", "Admin", "Manager"); c = s["_c"]
+    out = []
+    for t in rows(c.execute("SELECT * FROM kitchen_tickets WHERE restaurant_id=? AND status!='done' ORDER BY id", (s["rid"],))):
+        o = get_order(c, s["rid"], t["order_id"])
+        items = rows(c.execute("SELECT name,qty,note FROM order_items WHERE ticket_id=?", (t["id"],)))
+        tbl = one(c.execute("SELECT name FROM tables_ WHERE id=?", (o["table_id"],))) if o["table_id"] else None
+        out.append({**t, "order_code": o["code"], "token": o["token"], "type": o["type"],
+                    "table_name": tbl["name"] if tbl else "", "items": items})
+    c.close(); return out
+
+@app.post("/api/kitchen/{tid}/status")
+def kitchen_status(tid: int, body: StatusIn, req: Request):
+    s = staff_auth(req); require(s, "Kitchen", "Admin", "Manager"); c = s["_c"]
+    t = one(c.execute("SELECT * FROM kitchen_tickets WHERE id=? AND restaurant_id=?", (tid, s["rid"])))
+    if not t: c.close(); raise HTTPException(404, "Ticket not found")
+    if body.status not in ("pending", "preparing", "ready", "done"):
+        c.close(); raise HTTPException(400, "Invalid status")
+    c.execute("UPDATE kitchen_tickets SET status=? WHERE id=?", (body.status, tid))
+    o = get_order(c, s["rid"], t["order_id"])
+    if body.status == "preparing" and o["status"] == "new":
+        c.execute("UPDATE orders SET status='preparing' WHERE id=?", (o["id"],))
+    if body.status == "ready":
+        open_t = c.execute("SELECT COUNT(*) FROM kitchen_tickets WHERE order_id=? AND status NOT IN ('ready','done')",
+                           (o["id"],)).fetchone()[0]
+        if open_t == 0:
+            c.execute("UPDATE orders SET status='ready' WHERE id=? AND status NOT IN ('paid','cancelled','billed')", (o["id"],))
+        if o["waiter_id"]:
+            c.execute("INSERT INTO notifications(restaurant_id,staff_id,message,created) VALUES(?,?,?,?)",
+                      (s["rid"], o["waiter_id"], f"Food ready: {o['code']} (Token {o['token']})", now()))
+    c.commit(); c.close(); return {"ok": True}
+
+@app.get("/api/notifications")
+def notifications(req: Request):
+    s = staff_auth(req); c = s["_c"]
+    out = rows(c.execute("SELECT * FROM notifications WHERE staff_id=? ORDER BY id DESC LIMIT 50", (s["staff"]["id"],)))
+    c.execute("UPDATE notifications SET is_read=1 WHERE staff_id=?", (s["staff"]["id"],))
+    c.commit(); c.close(); return out
+
+@app.get("/api/waiters")
+def waiters(req: Request):
+    s = staff_auth(req); require(s, "Admin", "Manager", "Cashier"); c = s["_c"]
+    out = rows(c.execute("SELECT id,name,shift FROM staff WHERE restaurant_id=? AND role='Waiter' AND active=1", (s["rid"],)))
+    c.close(); return out
+
+# ---------- staff / attendance / reports / settings ----------
+@app.get("/api/staff")
+def list_staff(req: Request):
+    s = staff_auth(req); require(s, "Admin", "Manager"); c = s["_c"]
+    out = rows(c.execute("SELECT id,name,role,shift,active FROM staff WHERE restaurant_id=? ORDER BY id", (s["rid"],)))
+    c.close(); return out
+
+@app.post("/api/staff")
+def add_staff(body: StaffIn, req: Request):
+    s = staff_auth(req); require(s, "Admin"); c = s["_c"]
+    if body.role not in ("Admin","Manager","Cashier","Waiter","Kitchen"):
+        c.close(); raise HTTPException(400, "Invalid role")
+    if not (body.pin.isdigit() and len(body.pin) == 4):
+        c.close(); raise HTTPException(400, "PIN must be exactly 4 digits")
+    cur = c.execute("INSERT INTO staff(restaurant_id,name,role,shift,pin_hash) VALUES(?,?,?,?,?)",
+                    (s["rid"], body.name.strip(), body.role, body.shift, hash_secret(body.pin)))
+    audit(c, s["rid"], s["staff"]["name"], f"Staff added: {body.name} ({body.role})")
+    c.commit(); c.close(); return {"ok": True, "id": cur.lastrowid}
+
+@app.put("/api/staff/{sid}")
+def edit_staff(sid: int, body: StaffIn, req: Request):
+    s = staff_auth(req); require(s, "Admin"); c = s["_c"]
+    st = one(c.execute("SELECT * FROM staff WHERE id=? AND restaurant_id=?", (sid, s["rid"])))
+    if not st: c.close(); raise HTTPException(404, "Staff not found")
+    c.execute("UPDATE staff SET name=?,role=?,shift=? WHERE id=?",
+              (body.name.strip(), body.role, body.shift, sid))
+    if body.pin:
+        if not (body.pin.isdigit() and len(body.pin) == 4):
+            c.close(); raise HTTPException(400, "PIN must be exactly 4 digits")
+        c.execute("UPDATE staff SET pin_hash=?, must_change=1, failed=0, locked_until=NULL WHERE id=?",
+                  (hash_secret(body.pin), sid))
+        c.execute("DELETE FROM sessions WHERE kind='staff' AND staff_id=?", (sid,))
+        audit(c, s["rid"], s["staff"]["name"], f"PIN reset for {st['name']} ({st['role']})")
+    c.commit(); c.close(); return {"ok": True}
+
+@app.delete("/api/staff/{sid}")
+def del_staff(sid: int, req: Request):
+    s = staff_auth(req); require(s, "Admin"); c = s["_c"]
+    if sid == s["staff"]["id"]: c.close(); raise HTTPException(400, "You cannot remove yourself")
+    c.execute("UPDATE staff SET active=0 WHERE id=? AND restaurant_id=?", (sid, s["rid"]))
+    c.commit(); c.close(); return {"ok": True}
+
+@app.post("/api/attendance/{action}")
+def attendance(action: str, req: Request):
+    s = staff_auth(req); c = s["_c"]; sid = s["staff"]["id"]
+    row = one(c.execute("SELECT * FROM attendance WHERE staff_id=? AND adate=?", (sid, today())))
+    if action == "in":
+        if row and row["checkin"]: c.close(); raise HTTPException(400, "Already checked in today")
+        c.execute("INSERT INTO attendance(restaurant_id,staff_id,adate,checkin) VALUES(?,?,?,?)",
+                  (s["rid"], sid, today(), now()))
+    elif action == "out":
+        if not row or not row["checkin"]: c.close(); raise HTTPException(400, "Check in first")
+        c.execute("UPDATE attendance SET checkout=? WHERE id=?", (now(), row["id"]))
+    else:
+        c.close(); raise HTTPException(400, "Invalid action")
+    c.commit(); c.close(); return {"ok": True}
+
+@app.get("/api/attendance")
+def attendance_list(req: Request):
+    s = staff_auth(req); c = s["_c"]
+    if s["staff"]["role"] in ("Admin", "Manager"):
+        out = rows(c.execute("SELECT a.*, st.name, st.role FROM attendance a JOIN staff st ON st.id=a.staff_id "
+                             "WHERE a.restaurant_id=? ORDER BY a.id DESC LIMIT 100", (s["rid"],)))
+    else:
+        out = rows(c.execute("SELECT a.*, st.name, st.role FROM attendance a JOIN staff st ON st.id=a.staff_id "
+                             "WHERE a.staff_id=? ORDER BY a.id DESC LIMIT 30", (s["staff"]["id"],)))
+    c.close(); return out
+
+@app.get("/api/reports")
+def reports(req: Request, day: str = ""):
+    s = staff_auth(req); require(s, "Admin", "Cashier"); c = s["_c"]
+    day = day or today()
+    pays = rows(c.execute("SELECT method, COUNT(*) n, COALESCE(SUM(amount),0) total FROM payments "
+                          "WHERE restaurant_id=? AND date(created)=? GROUP BY method", (s["rid"], day)))
+    orders = rows(c.execute("SELECT * FROM orders WHERE restaurant_id=? AND date(created)=? ORDER BY id", (s["rid"], day)))
+    gst_total = 0; sales = 0
+    for o in orders:
+        d = order_dict(c, o, "Admin")
+        if o["status"] == "paid": gst_total += d["gst"]; sales += d["total"]
+    out = {"day": day, "payments_by_method": pays,
+           "collected": round(sum(p["total"] for p in pays), 2),
+           "orders_count": len(orders), "paid_orders": sum(1 for o in orders if o["status"] == "paid"),
+           "sales_total": round(sales, 2), "gst_total": round(gst_total, 2),
+           "by_type": rows(c.execute("SELECT type, COUNT(*) n FROM orders WHERE restaurant_id=? AND date(created)=? GROUP BY type",
+                                     (s["rid"], day)))}
+    c.close(); return out
+
+# ---------- payment history (Admin + Cashier only) ----------
+PAY_METHODS = ("cash", "upi", "card")
+TYPE_LABELS = {"dinein": "Dine-in", "takeaway": "Takeaway",
+               "online-pickup": "Online · Pickup", "online-delivery": "Online · Delivery"}
+
+def payment_history(c, rid, date_from, date_to, method, q, show_phone=False):
+    """Filtered payments with bill context + summary. Amount roles only (caller checks)."""
+    date_to = date_to or today(); date_from = date_from or date_to
+    for d in (date_from, date_to):
+        try: date.fromisoformat(d)
+        except ValueError: raise HTTPException(400, "Dates must be YYYY-MM-DD")
+    if date_from > date_to: raise HTTPException(400, "From date must be before To date")
+    if method and method not in PAY_METHODS + ("other",):
+        raise HTTPException(400, "Invalid payment method filter")
+    sql = ("SELECT p.*, o.code order_code, o.token, o.type, o.customer_name, o.phone, "
+           "o.status order_status, o.discount_percent, t.name table_name, "
+           "(SELECT COALESCE(SUM(p2.amount),0) FROM payments p2 WHERE p2.order_id=p.order_id AND p2.id<=p.id) paid_up_to "
+           "FROM payments p JOIN orders o ON o.id=p.order_id "
+           "LEFT JOIN tables_ t ON t.id=o.table_id "
+           "WHERE p.restaurant_id=? AND date(p.created) BETWEEN ? AND ?")
+    args = [rid, date_from, date_to]
+    if method == "other":
+        sql += " AND p.method NOT IN ('cash','upi','card')"
+    elif method:
+        sql += " AND p.method=?"; args.append(method)
+    if q:
+        sql += (" AND (o.code LIKE ? ESCAPE '\\' OR o.customer_name LIKE ? ESCAPE '\\' "
+                "OR o.phone LIKE ? ESCAPE '\\' OR CAST(o.token AS TEXT)=?)")
+        esc_q = q.strip().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        like = f"%{esc_q}%"; args += [like, like, like, q.strip().lstrip("#")]
+    sql += " ORDER BY p.id DESC"
+    pays = rows(c.execute(sql, args))
+    totals = {}  # order_id -> (bill_total, paid_total, balance) via order_dict math
+    for p in pays:
+        if p["order_id"] not in totals:
+            o = get_order(c, rid, p["order_id"])
+            d = order_dict(c, o, "Admin")
+            totals[p["order_id"]] = (d["total"], d["paid"], d["balance"])
+        total, paid, balance = totals[p["order_id"]]
+        p["amount"] = round(p["amount"], 2)
+        p["bill_total"] = total; p["paid_total"] = paid; p["balance"] = balance
+        p["balance_after"] = round(total - p["paid_up_to"], 2)
+        p["type_label"] = TYPE_LABELS.get(p["type"], p["type"])
+        if not show_phone: p["phone"] = mask_phone(p["phone"])
+        p["status"] = ("cancelled" if p["order_status"] == "cancelled"
+                       else "paid in full" if p["balance_after"] <= 0.01 else "partial")
+    summary = {"count": len(pays), "total": round(sum(p["amount"] for p in pays), 2),
+               "cash": 0.0, "upi": 0.0, "card": 0.0, "other": 0.0}
+    for p in pays:
+        summary[p["method"] if p["method"] in PAY_METHODS else "other"] += p["amount"]
+    for k in ("cash", "upi", "card", "other"): summary[k] = round(summary[k], 2)
+    return pays, summary, date_from, date_to
+
+@app.get("/api/payments")
+def list_payments(req: Request, date_from: str = "", date_to: str = "",
+                  method: str = "", q: str = ""):
+    s = staff_auth(req); require(s, *AMOUNT_ROLES); c = s["_c"]
+    try:
+        pays, summary, f, t = payment_history(c, s["rid"], date_from, date_to, method, q,
+                                              show_phone=(s["staff"]["role"] == "Admin"))
+    except HTTPException:
+        c.close(); raise
+    c.close()
+    return {"payments": pays[:500], "summary": summary, "from": f, "to": t,
+            "truncated": len(pays) > 500}
+
+@app.get("/api/payments/export.csv")
+def export_payments(req: Request, date_from: str = "", date_to: str = "",
+                    method: str = "", q: str = ""):
+    s = staff_auth(req); require(s, *AMOUNT_ROLES); c = s["_c"]
+    try:
+        pays, summary, f, t = payment_history(c, s["rid"], date_from, date_to, method, q)
+    except HTTPException:
+        c.close(); raise
+    c.close()
+    buf = io.StringIO(); w = csv.writer(buf)
+    w.writerow(["Date", "Time", "Order", "Token", "Type", "Table", "Customer", "Phone",
+                "Amount (INR)", "Method", "Received by", "Bill total (INR)",
+                "Balance after payment (INR)", "Status"])
+    for p in reversed(pays):  # chronological in the file
+        w.writerow([p["created"][:10], p["created"][11:16], p["order_code"], p["token"],
+                    p["type_label"], p["table_name"] or "", p["customer_name"], p["phone"],
+                    f"{p['amount']:.2f}", p["method"].upper(), p["by_staff"],
+                    f"{p['bill_total']:.2f}", f"{p['balance_after']:.2f}", p["status"]])
+    w.writerow([])
+    w.writerow(["Summary", f"{f} to {t}", f"{summary['count']} payments",
+                f"Total {summary['total']:.2f}", f"Cash {summary['cash']:.2f}",
+                f"UPI {summary['upi']:.2f}", f"Card {summary['card']:.2f}",
+                f"Other {summary['other']:.2f}"])
+    return Response(buf.getvalue(), media_type="text/csv",
+                    headers={"Content-Disposition":
+                             f'attachment; filename="payment-history-{f}-to-{t}.csv"'})
+
+@app.get("/api/settings")
+def get_settings(req: Request):
+    s = staff_auth(req); require(s, "Admin"); c = s["_c"]
+    r = one(c.execute("SELECT * FROM restaurants WHERE id=?", (s["rid"],)))
+    d = pub_restaurant(r); d["upi_id"] = r["upi_id"]; c.close(); return d
+
+@app.put("/api/settings")
+def put_settings(body: SettingsIn, req: Request):
+    s = staff_auth(req); require(s, "Admin"); c = s["_c"]
+    r = one(c.execute("SELECT * FROM restaurants WHERE id=?", (s["rid"],)))
+    upi = body.upi_id.strip()
+    if upi and not re.fullmatch(r"[\w.\-]{2,}@[a-zA-Z]{2,}", upi):
+        c.close(); raise HTTPException(400, "UPI ID looks wrong — example: yourname@okhdfcbank")
+    if not (0 <= body.gst_percent <= 50):
+        c.close(); raise HTTPException(400, "GST % must be 0-50")
+    c.execute("UPDATE restaurants SET name=?,location=?,phone=?,upi_id=?,gst_percent=?,online_on=? WHERE id=?",
+              (clean(body.name, 80) or r["name"], clean(body.location, 200), clean(body.phone, 20), upi,
+               body.gst_percent, body.online_on, s["rid"]))
+    audit(c, s["rid"], s["staff"]["name"], "Settings updated")
+    c.commit(); c.close(); return {"ok": True}
+
+@app.post("/api/settings/online/{state}")
+def toggle_online(state: int, req: Request):
+    s = staff_auth(req); require(s, "Admin"); c = s["_c"]
+    c.execute("UPDATE restaurants SET online_on=? WHERE id=?", (1 if state else 0, s["rid"]))
+    audit(c, s["rid"], s["staff"]["name"], f"Online orders {'ON' if state else 'OFF'}")
+    c.commit(); c.close(); return {"ok": True, "online_on": 1 if state else 0}
+
+@app.get("/api/audit")
+def get_audit(req: Request):
+    s = staff_auth(req); require(s, "Admin"); c = s["_c"]
+    out = rows(c.execute("SELECT * FROM audit WHERE restaurant_id=? ORDER BY id DESC LIMIT 100", (s["rid"],)))
+    c.close(); return out
+
+@app.get("/api/reservations")
+def list_reservations(req: Request):
+    s = staff_auth(req); require(s, "Admin", "Manager", "Cashier"); c = s["_c"]
+    out = rows(c.execute("SELECT r.*, t.name table_name FROM reservations r LEFT JOIN tables_ t ON t.id=r.table_id "
+                         "WHERE r.restaurant_id=? ORDER BY r.rdate DESC, r.rtime LIMIT 100", (s["rid"],)))
+    if s["staff"]["role"] != "Admin":
+        for r in out: r["phone"] = mask_phone(r["phone"])
+    c.close(); return out
+
+@app.post("/api/reservations/{rid_}/status")
+def reservation_status(rid_: int, body: StatusIn, req: Request):
+    s = staff_auth(req); require(s, "Admin", "Manager", "Cashier"); c = s["_c"]
+    if body.status not in ("booked", "seated", "cancelled", "no-show"):
+        c.close(); raise HTTPException(400, "Invalid status")
+    c.execute("UPDATE reservations SET status=? WHERE id=? AND restaurant_id=?", (body.status, rid_, s["rid"]))
+    c.commit(); c.close(); return {"ok": True}
+
+# ---------- public (customer) ----------
+@app.get("/api/public/{code}")
+def public_info(code: str):
+    c = db(); r = restaurant_by_code(c, code)
+    menu = rows(c.execute("SELECT id,name,category,price,veg,available FROM menu_items WHERE restaurant_id=? AND available=1 ORDER BY category,name", (r["id"],)))
+    tables = rows(c.execute("SELECT id,name,seats FROM tables_ WHERE restaurant_id=? ORDER BY id", (r["id"],)))
+    c.close(); return {"restaurant": pub_restaurant(r), "menu": menu, "tables": tables}
+
+@app.post("/api/public/{code}/order")
+def public_order(code: str, body: PublicOrderIn, req: Request):
+    rate_limit(req, "pub-order:" + code.upper(), 30, window=600)
+    c = db(); r = restaurant_by_code(c, code)
+    if not r["online_on"]:
+        c.close(); raise HTTPException(403, "Online orders are currently closed")
+    if not body.customer_name.strip() or not (10 <= len(re.sub(r"\D", "", body.phone)) <= 15):
+        c.close(); raise HTTPException(400, "Enter your name and a valid phone number")
+    if body.type not in ("pickup", "delivery"):
+        c.close(); raise HTTPException(400, "Choose pickup or delivery")
+    if body.type == "delivery" and not body.address.strip():
+        c.close(); raise HTTPException(400, "Enter delivery address")
+    try:
+        o = create_order(c, r["id"], "online-" + body.type, None, None,
+                         body.customer_name.strip(), body.phone.strip(), body.address, body.items, "online customer")
+    except HTTPException:
+        c.rollback(); c.close(); raise
+    d = order_dict(c, o, "Admin"); c.commit(); c.close()
+    return {"code": d["code"], "token": d["token"], "total": d["total"],
+            "message": "Order placed. Pay at counter / on delivery."}
+
+@app.post("/api/public/{code}/reserve")
+def public_reserve(code: str, body: ReservationIn, req: Request):
+    rate_limit(req, "pub-reserve:" + code.upper(), 30, window=600)
+    c = db(); r = restaurant_by_code(c, code)
+    if not body.name.strip() or not (10 <= len(re.sub(r"\D", "", body.phone)) <= 15):
+        c.close(); raise HTTPException(400, "Enter your name and a valid phone number")
+    if body.rdate < today():
+        c.close(); raise HTTPException(400, "Choose today or a future date")
+    table_id = body.table_id
+    if table_id:
+        clash = c.execute("SELECT id FROM reservations WHERE restaurant_id=? AND table_id=? AND rdate=? AND rtime=? AND status='booked'",
+                          (r["id"], table_id, body.rdate, body.rtime)).fetchone()
+        if clash:
+            c.close(); raise HTTPException(409, "That table is already booked at that time. Choose another table/time.")
+    else:
+        booked = {x[0] for x in c.execute("SELECT table_id FROM reservations WHERE restaurant_id=? AND rdate=? AND rtime=? AND status='booked'",
+                                          (r["id"], body.rdate, body.rtime))}
+        free = [t for t in rows(c.execute("SELECT * FROM tables_ WHERE restaurant_id=? ORDER BY seats", (r["id"],)))
+                if t["id"] not in booked and t["seats"] >= body.guests]
+        if not free:
+            c.close(); raise HTTPException(409, "No table available at that time. Try another time.")
+        table_id = free[0]["id"]
+    code_ = "RSV-" + secrets.token_hex(3).upper()
+    c.execute("INSERT INTO reservations(restaurant_id,code,name,phone,rdate,rtime,guests,table_id,created) VALUES(?,?,?,?,?,?,?,?,?)",
+              (r["id"], code_, clean(body.name, 80), clean(body.phone, 20), body.rdate, body.rtime,
+               max(1, min(body.guests, 50)), table_id, now()))
+    tname = c.execute("SELECT name FROM tables_ WHERE id=?", (table_id,)).fetchone()[0]
+    c.commit(); c.close()
+    return {"code": code_, "table": tname, "rdate": body.rdate, "rtime": body.rtime, "guests": body.guests}
+
+@app.get("/api/public/{code}/reservation/{rcode}")
+def public_reservation_lookup(code: str, rcode: str, req: Request, phone: str = ""):
+    rate_limit(req, "pub-lookup:" + code.upper(), 30, window=600)
+    c = db(); r = restaurant_by_code(c, code)
+    res = one(c.execute("SELECT r.*, t.name table_name FROM reservations r LEFT JOIN tables_ t ON t.id=r.table_id "
+                        "WHERE r.restaurant_id=? AND r.code=?", (r["id"], rcode.upper())))
+    c.close()
+    # booking code alone is not enough: phone must match (customer privacy)
+    if not res or re.sub(r"\D", "", phone)[-10:] != re.sub(r"\D", "", res["phone"])[-10:]:
+        raise HTTPException(404, "Booking not found. Check your booking code and phone number.")
+    res["phone"] = mask_phone(res["phone"])
+    return res
+
+class CancelIn(BaseModel): phone: str = ""
+@app.post("/api/public/{code}/reservation/{rcode}/cancel")
+def public_reservation_cancel(code: str, rcode: str, req: Request, body: CancelIn = CancelIn()):
+    rate_limit(req, "pub-lookup:" + code.upper(), 30, window=600)
+    c = db(); r = restaurant_by_code(c, code)
+    res = one(c.execute("SELECT phone FROM reservations WHERE restaurant_id=? AND code=?",
+                        (r["id"], rcode.upper())))
+    if not res or re.sub(r"\D", "", body.phone)[-10:] != re.sub(r"\D", "", res["phone"])[-10:]:
+        c.close(); raise HTTPException(404, "Booking not found. Check your booking code and phone number.")
+    cur = c.execute("UPDATE reservations SET status='cancelled' WHERE restaurant_id=? AND code=? AND status='booked'",
+                    (r["id"], rcode.upper()))
+    c.commit(); c.close()
+    if cur.rowcount == 0: raise HTTPException(404, "Booking not found or already cancelled")
+    return {"ok": True}
+
+@app.get("/api/display/{code}")
+def display_state(code: str):
+    c = db(); r = restaurant_by_code(c, code)
+    d = one(c.execute("SELECT * FROM display_state WHERE restaurant_id=?", (r["id"],)))
+    c.close()
+    if not d: return {"restaurant": r["name"], "amount": None, "upi_id": r["upi_id"]}
+    return {"restaurant": r["name"], "amount": d["amount"], "qr_payload": d["qr_payload"],
+            "payee_name": r["name"], "upi_id": r["upi_id"], "updated": d["updated"]}
+
+@app.get("/api/qr")
+def qr_png(data: str):
+    if len(data) > 500 or not data.startswith("upi://pay?"):
+        raise HTTPException(400, "Invalid QR data")
+    img = qrcode.make(data)
+    buf = io.BytesIO(); img.save(buf, format="PNG")
+    return Response(buf.getvalue(), media_type="image/png",
+                    headers={"Cache-Control": "no-store"})
+
+@app.get("/api/health")
+def health():
+    try:
+        c = db(); c.execute("SELECT 1").fetchone(); c.close()
+        return {"ok": True, "time": now()}
+    except Exception:
+        return JSONResponse({"ok": False}, status_code=503)
+
+# ---------- static / PWA ----------
+@app.get("/")
+def index(): return FileResponse(BASE / "static" / "index.html")
+
+@app.get("/order/{code}")
+@app.get("/book/{code}")
+@app.get("/display/{code}")
+@app.get("/owner")
+def spa(code: str = ""): return FileResponse(BASE / "static" / "index.html")
+
+app.mount("/static", StaticFiles(directory=BASE / "static"), name="static")
+
+if __name__ == "__main__":
+    import uvicorn
+    uvicorn.run(app, host="0.0.0.0", port=int(os.environ.get("PORT", "8000")))

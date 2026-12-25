@@ -1,0 +1,393 @@
+#!/usr/bin/env python3
+"""End-to-end smoke tests. Run server first with SPICE_DB=/tmp/test.db, then: python3 tests_smoke.py"""
+import json, urllib.request, urllib.error
+
+BASE = "http://127.0.0.1:8765"
+passed = failed = 0
+
+def call(method, path, body=None, token=None):
+    req = urllib.request.Request(BASE + path, method=method,
+        data=json.dumps(body).encode() if body is not None else None,
+        headers={"Content-Type": "application/json",
+                 **({"Authorization": "Bearer " + token} if token else {})})
+    try:
+        with urllib.request.urlopen(req) as r:
+            return r.status, json.loads(r.read() or b"{}")
+    except urllib.error.HTTPError as e:
+        try: return e.code, json.loads(e.read() or b"{}")
+        except Exception: return e.code, {}
+
+def check(name, cond, extra=""):
+    global passed, failed
+    if cond: passed += 1; print(f"  PASS {name}")
+    else: failed += 1; print(f"  FAIL {name} {extra}")
+
+print("== health / owner ==")
+s, d = call("GET", "/api/health"); check("health", s == 200)
+s, d = call("POST", "/api/owner/login", {"username": "owner", "password": "wrong"})
+check("owner wrong password rejected", s == 401)
+s, d = call("POST", "/api/owner/login", {"username": "owner", "password": "owner123"})
+check("owner login", s == 200 and d.get("token")); owner = d["token"]
+s, d = call("GET", "/api/owner/restaurants", token=owner)
+check("seed restaurant SPICE exists", s == 200 and any(r["code"] == "SPICE" for r in d), str(d))
+
+print("== restaurant open + staff login ==")
+s, d = call("POST", "/api/open", {"code": "SPICE", "passcode": "wrong"})
+check("wrong passcode rejected", s == 401)
+s, d = call("POST", "/api/open", {"code": "SPICE", "passcode": "spice123"})
+check("open restaurant", s == 200 and len(d["staff"]) == 7, str(d)[:200])
+staff = {x["name"]: x for x in d["staff"]}
+check("staff roles correct", staff["Krishna"]["role"] == "Manager" and staff["Chef Siva"]["role"] == "Kitchen")
+
+def login(name, pin):
+    s, d = call("POST", "/api/staff/login", {"code": "SPICE", "staff_id": staff[name]["id"], "pin": pin})
+    assert s == 200, (name, s, d)
+    return d["token"]
+
+admin = login("Vamsi", "1111"); manager = login("Krishna", "2222")
+cashier = login("Rohit Yalla", "3333"); waiter = login("Vikram Singh", "4444")
+waiter2 = login("Sneha Kulkarni", "4445"); kitchen = login("Chef Siva", "5555")
+s, d = call("POST", "/api/staff/login", {"code": "SPICE", "staff_id": staff["Vamsi"]["id"], "pin": "9999"})
+check("wrong PIN rejected", s == 401)
+
+print("== role visibility ==")
+for name, tok, expect in [("Admin", admin, True), ("Cashier", cashier, True),
+                          ("Manager", manager, False), ("Waiter", waiter, False), ("Kitchen", kitchen, False)]:
+    s, d = call("GET", "/api/dashboard", token=tok)
+    check(f"today amount visible to {name} = {expect}", ("today_amount" in d) == expect, str(d))
+s, d = call("GET", "/api/reports", token=waiter); check("waiter cannot see reports", s == 403)
+s, d = call("GET", "/api/reports", token=manager); check("manager cannot see reports", s == 403)
+s, d = call("GET", "/api/settings", token=cashier); check("cashier cannot open settings", s == 403)
+s, d = call("POST", "/api/settings/online/0", {}, token=manager); check("manager cannot toggle online", s == 403)
+s, d = call("GET", "/api/menu", token=kitchen)
+check("kitchen menu has no prices", s == 200 and all("price" not in m for m in d))
+check("menu seeded 23 items", len(d) == 23, str(len(d)))
+
+print("== order -> kitchen -> add-on -> bill -> QR -> pay ==")
+s, menu = call("GET", "/api/menu", token=admin)
+biryani = next(m for m in menu if "Hyderabadi" in m["name"])
+paneer = next(m for m in menu if m["name"] == "Paneer Tikka")
+s, tables = call("GET", "/api/tables", token=admin)
+check("12 tables seeded", len(tables) == 12)
+s, o = call("POST", "/api/orders", {"type": "dinein", "table_id": tables[0]["id"],
+    "waiter_id": staff["Vikram Singh"]["id"],
+    "items": [{"menu_item_id": biryani["id"], "qty": 1}]}, token=cashier)
+check("dine-in order created", s == 200 and o["token"] >= 1, str(o)[:200]); oid = o["id"]
+s, tix = call("GET", "/api/kitchen", token=kitchen)
+mine = [t for t in tix if t["order_id"] == oid]
+check("kitchen ticket created, no prices", len(mine) == 1 and "price" not in json.dumps(mine))
+call("POST", f"/api/kitchen/{mine[0]['id']}/status", {"status": "preparing"}, token=kitchen)
+call("POST", f"/api/kitchen/{mine[0]['id']}/status", {"status": "ready"}, token=kitchen)
+s, notifs = call("GET", "/api/notifications", token=waiter)
+check("waiter got ready notification", any("ready" in n["message"].lower() for n in notifs), str(notifs))
+s, o2 = call("POST", f"/api/orders/{oid}/items", [{"menu_item_id": paneer["id"], "qty": 1}], token=waiter)
+check("add-on creates new ticket, one bill", s == 200 and o2.get("new_ticket_id") and len(o2["items"]) == 2)
+s, tix = call("GET", "/api/kitchen", token=kitchen)
+check("add-on ticket in kitchen", any(t["id"] == o2["new_ticket_id"] for t in tix))
+s, orders_w2 = call("GET", "/api/orders", token=waiter2)
+check("other waiter cannot see this order", all(x["id"] != oid for x in orders_w2))
+s, d = call("GET", f"/api/orders/{oid}", token=waiter2)
+check("other waiter blocked from order detail", s == 403)
+s, o3 = call("GET", f"/api/orders/{oid}", token=waiter)
+check("waiter order has no amounts", "total" not in o3 and all("price" not in i for i in o3["items"]))
+
+s, d = call("POST", f"/api/orders/{oid}/discount", {"discount_percent": 10}, token=cashier)
+# subtotal 460+320=780, discount 78, GST 5% of 702=35.10, total 737.10
+check("bill math discount+GST", abs(d["total"] - 737.10) < 0.01, str(d.get("total")))
+s, d = call("POST", f"/api/orders/{oid}/display", {}, token=cashier)
+check("display needs UPI ID first", s == 400)
+s, st = call("GET", "/api/settings", token=admin)
+st.update({"upi_id": "spicevilla@okbank", "location": "Main Road, Ongole"})
+s, d = call("PUT", "/api/settings", st, token=admin); check("admin saves UPI+location", s == 200)
+s, d = call("POST", f"/api/orders/{oid}/display", {}, token=cashier)
+check("QR payload has exact amount", s == 200 and "am=737.10" in d["qr_payload"]
+      and "spicevilla%40okbank" in d["qr_payload"], str(d))
+s, disp = call("GET", "/api/display/SPICE")
+check("customer display shows amount", disp.get("amount") == 737.10, str(disp))
+s, d = call("POST", f"/api/orders/{oid}/pay", {"amount": 737.10, "method": "upi"}, token=cashier)
+check("payment -> balance zero", abs(d["balance"]) < 0.01, str(d.get("balance")))
+s, o4 = call("GET", f"/api/orders/{oid}", token=admin)
+check("order paid", o4["status"] == "paid")
+s, disp = call("GET", "/api/display/SPICE")
+check("display cleared after payment", disp.get("amount") is None)
+s, tables = call("GET", "/api/tables", token=admin)
+check("table freed after payment", tables[0]["status"] == "free")
+
+print("== online orders toggle ==")
+s, pub = call("GET", "/api/public/SPICE")
+check("public page shows location+menu", pub["restaurant"]["location"] == "Main Road, Ongole" and len(pub["menu"]) == 23)
+call("POST", "/api/settings/online/0", {}, token=admin)
+s, d = call("POST", "/api/public/SPICE/order", {"customer_name": "Test", "phone": "9876543210",
+    "type": "pickup", "items": [{"menu_item_id": biryani["id"], "qty": 1}]})
+check("online OFF rejects order", s == 403, str(d))
+call("POST", "/api/settings/online/1", {}, token=admin)
+s, d = call("POST", "/api/public/SPICE/order", {"customer_name": "Test", "phone": "9876543210",
+    "type": "delivery", "address": "Some street", "items": [{"menu_item_id": biryani["id"], "qty": 2}]})
+check("online ON accepts, token given", s == 200 and d["token"] >= 1 and d["total"] > 0, str(d))
+
+print("== reservations ==")
+s, r1 = call("POST", "/api/public/SPICE/reserve", {"name": "A", "phone": "9876543210",
+    "rdate": "2099-01-01", "rtime": "19:30", "guests": 2, "table_id": tables[1]["id"]})
+check("reservation booked with code", s == 200 and r1["code"].startswith("RSV-"), str(r1))
+s, d = call("POST", "/api/public/SPICE/reserve", {"name": "B", "phone": "9876543211",
+    "rdate": "2099-01-01", "rtime": "19:30", "guests": 2, "table_id": tables[1]["id"]})
+check("double booking prevented", s == 409, str(d))
+s, d = call("GET", f"/api/public/SPICE/reservation/{r1['code']}")
+check("booking lookup without phone blocked (privacy)", s == 404)
+s, d = call("GET", f"/api/public/SPICE/reservation/{r1['code']}?phone=9000000000")
+check("booking lookup wrong phone blocked", s == 404)
+s, d = call("GET", f"/api/public/SPICE/reservation/{r1['code']}?phone=9876543210")
+check("booking lookup works with code+phone, phone masked",
+      s == 200 and d["status"] == "booked" and "987654" not in d["phone"] and d["phone"].endswith("3210"), str(d))
+s, d = call("POST", f"/api/public/SPICE/reservation/{r1['code']}/cancel", {"phone": "9876543210"})
+check("booking cancel works", s == 200)
+
+print("== attendance / reports ==")
+s, d = call("POST", "/api/attendance/in", {}, token=waiter); check("check in", s == 200)
+s, d = call("POST", "/api/attendance/out", {}, token=waiter); check("check out", s == 200)
+s, rep = call("GET", "/api/reports", token=admin)
+check("report collected includes UPI payment", rep["collected"] >= 737.10, str(rep))
+
+print("== payment history ==")
+for name, tok in [("Manager", manager), ("Waiter", waiter), ("Kitchen", kitchen)]:
+    s, d = call("GET", "/api/payments", token=tok)
+    check(f"{name} blocked from payment history", s == 403)
+    s, d = call("GET", "/api/payments/export.csv", token=tok)
+    check(f"{name} blocked from payment CSV export", s == 403)
+s, ph = call("GET", "/api/payments", token=admin)
+mine = [p for p in ph["payments"] if p["order_id"] == oid]
+check("admin sees payment with full context", s == 200 and len(mine) == 1
+      and abs(mine[0]["amount"] - 737.10) < 0.01 and mine[0]["method"] == "upi"
+      and mine[0]["by_staff"] == "Rohit Yalla" and abs(mine[0]["bill_total"] - 737.10) < 0.01
+      and abs(mine[0]["balance_after"]) < 0.01 and mine[0]["status"] == "paid in full"
+      and mine[0]["type_label"] == "Dine-in" and mine[0]["table_name"] == "T1", str(mine))
+s, ph_c = call("GET", "/api/payments", token=cashier)
+check("cashier can see payment history", s == 200 and ph_c["summary"]["count"] >= 1)
+sm = ph["summary"]
+check("summary math adds up", abs(sm["total"] - (sm["cash"] + sm["upi"] + sm["card"] + sm["other"])) < 0.01
+      and sm["upi"] >= 737.10 and sm["count"] == len(ph["payments"]), str(sm))
+# partial payment, then settle by card
+s, o5 = call("POST", "/api/orders", {"type": "takeaway", "customer_name": "Priya",
+    "items": [{"menu_item_id": paneer["id"], "qty": 1}]}, token=cashier)
+total5 = o5["total"]  # 320 + 5% GST = 336
+call("POST", f"/api/orders/{o5['id']}/pay", {"amount": 100, "method": "cash"}, token=cashier)
+s, ph = call("GET", "/api/payments?q=Priya", token=admin)
+check("search by customer + partial status/balance", len(ph["payments"]) == 1
+      and ph["payments"][0]["status"] == "partial"
+      and abs(ph["payments"][0]["balance_after"] - (total5 - 100)) < 0.01
+      and ph["payments"][0]["type_label"] == "Takeaway", str(ph["payments"]))
+call("POST", f"/api/orders/{o5['id']}/pay", {"amount": total5 - 100, "method": "card"}, token=admin)
+s, ph = call("GET", f"/api/payments?q={o5['code']}", token=admin)
+check("search by order code, both payments listed", len(ph["payments"]) == 2
+      and abs(ph["summary"]["total"] - total5) < 0.01
+      and abs(ph["summary"]["cash"] - 100) < 0.01
+      and abs(ph["summary"]["card"] - (total5 - 100)) < 0.01, str(ph["summary"]))
+s, od = call("GET", f"/api/orders/{o5['id']}", token=admin)
+check("order detail lists its payments", len(od.get("payments", [])) == 2)
+s, ph = call("GET", "/api/payments?method=upi", token=admin)
+check("method filter UPI only", all(p["method"] == "upi" for p in ph["payments"])
+      and ph["summary"]["cash"] == 0 and ph["summary"]["card"] == 0)
+import datetime as _dt
+yday = (_dt.date.today() - _dt.timedelta(days=1)).isoformat()
+s, ph = call("GET", f"/api/payments?date_from={yday}&date_to={yday}", token=admin)
+check("yesterday range empty on fresh DB", s == 200 and ph["summary"]["count"] == 0, str(ph["summary"]))
+week_ago = (_dt.date.today() - _dt.timedelta(days=6)).isoformat()
+s, ph = call("GET", f"/api/payments?date_from={week_ago}", token=admin)
+check("last-7-days range includes today", ph["summary"]["count"] >= 3, str(ph["summary"]))
+s, d = call("GET", f"/api/payments?date_from={yday}&date_to={week_ago}", token=admin)
+check("reversed date range rejected", s == 400)
+s, d = call("GET", "/api/payments?method=bitcoin", token=admin)
+check("invalid method filter rejected", s == 400)
+req = urllib.request.Request(BASE + "/api/payments/export.csv",
+                             headers={"Authorization": "Bearer " + admin})
+with urllib.request.urlopen(req) as r:
+    csv_text = r.read().decode(); csv_type = r.headers.get_content_type()
+check("CSV export has header, rows, summary", csv_type == "text/csv"
+      and csv_text.startswith("Date,Time,Order") and o5["code"] in csv_text
+      and "Summary" in csv_text and "Priya" in csv_text, csv_text[:200])
+
+print("== multi-restaurant separation ==")
+s, d = call("POST", "/api/owner/restaurants", {"code": "TEST2", "name": "Test Dhaba",
+    "passcode": "test123", "location": "Elsewhere"}, token=owner)
+check("owner creates 2nd restaurant", s == 200, str(d))
+s, d2 = call("POST", "/api/open", {"code": "TEST2", "passcode": "test123"})
+check("2nd restaurant opens separately", s == 200 and d2["restaurant"]["name"] == "Test Dhaba")
+admin2_staff = d2["staff"][0]
+s, d3 = call("POST", "/api/staff/login", {"code": "TEST2", "staff_id": admin2_staff["id"], "pin": "1111"})
+admin2 = d3["token"]
+s, orders2 = call("GET", "/api/orders", token=admin2)
+check("2nd restaurant sees none of Spice Villa orders", s == 200 and len(orders2) == 0)
+s, d = call("GET", f"/api/orders/{oid}", token=admin2)
+check("cross-restaurant order access blocked", s == 404)
+s, d = call("GET", "/api/dashboard", token=admin2)
+check("2nd restaurant amount separate (0)", d.get("today_amount") == 0)
+s, ph2 = call("GET", "/api/payments", token=admin2)
+check("2nd restaurant payment history separate (empty)", s == 200 and ph2["summary"]["count"] == 0)
+# deactivate + reactivate cleanup check
+s, rests = call("GET", "/api/owner/restaurants", token=owner)
+test2 = next(r for r in rests if r["code"] == "TEST2")
+body = {"name": test2["name"], "location": test2["location"], "phone": "", "upi_id": "",
+        "gst_percent": 5, "online_on": 1, "active": 0, "passcode": ""}
+s, d = call("PUT", f"/api/owner/restaurants/{test2['id']}", body, token=owner)
+s, d = call("POST", "/api/open", {"code": "TEST2", "passcode": "test123"})
+check("deactivated restaurant cannot open", s == 403)
+
+
+print("== hardening: privacy / security / 30-day history ==")
+import datetime as _d2
+# order with a real-looking customer phone, paid by UPI
+s, o6 = call("POST", "/api/orders", {"type": "takeaway", "customer_name": "Privacy Test",
+    "phone": "9812345678", "items": [{"menu_item_id": paneer["id"], "qty": 1}]}, token=cashier)
+call("POST", f"/api/orders/{o6['id']}/pay", {"amount": o6["total"], "method": "upi"}, token=cashier)
+s, ph = call("GET", "/api/payments?q=Privacy", token=cashier)
+check("cashier payment history masks phone", s == 200 and ph["payments"]
+      and "981234" not in ph["payments"][0]["phone"] and ph["payments"][0]["phone"].endswith("5678"), str(ph))
+s, ph = call("GET", "/api/payments?q=Privacy", token=admin)
+check("admin payment history shows full phone", ph["payments"][0]["phone"] == "9812345678")
+req = urllib.request.Request(BASE + "/api/payments/export.csv?q=Privacy",
+                             headers={"Authorization": "Bearer " + admin})
+with urllib.request.urlopen(req) as r: csv_priv = r.read().decode()
+check("CSV masks phone even for admin", "9812345678" not in csv_priv and "5678" in csv_priv)
+s, od = call("GET", f"/api/orders/{o6['id']}", token=cashier)
+check("cashier order detail masks phone", "981234" not in od["phone"])
+s, od = call("GET", f"/api/orders/{o6['id']}", token=admin)
+check("admin order detail shows full phone", od["phone"] == "9812345678")
+s, ol = call("GET", "/api/orders", token=admin)
+mine = [o for o in ol if o["id"] == o6["id"]]
+check("order list masks phone even for admin", mine and "981234" not in mine[0]["phone"])
+s, rl = call("GET", "/api/reservations", token=cashier)
+check("cashier reservations mask phones", all("987654" not in (r["phone"] or "") for r in rl))
+# 30-day range includes today's payments; summary consistent
+from30 = (_d2.date.today() - _d2.timedelta(days=29)).isoformat()
+s, ph30 = call("GET", f"/api/payments?date_from={from30}&date_to={_d2.date.today().isoformat()}", token=admin)
+check("30-day payment history works", s == 200 and ph30["summary"]["count"] >= 3
+      and ph30["from"] == from30, str(ph30.get("summary")))
+req = urllib.request.Request(BASE + f"/api/payments/export.csv?date_from={from30}",
+                             headers={"Authorization": "Bearer " + cashier})
+with urllib.request.urlopen(req) as r: csv30 = r.read().decode()
+check("30-day CSV export works", "Summary" in csv30 and "9812345678" not in csv30)
+# security headers
+req = urllib.request.Request(BASE + "/api/health")
+with urllib.request.urlopen(req) as r: hdrs = r.headers
+check("security headers present", hdrs.get("X-Content-Type-Options") == "nosniff"
+      and hdrs.get("X-Frame-Options") == "DENY"
+      and "frame-ancestors 'none'" in (hdrs.get("Content-Security-Policy") or "")
+      and hdrs.get("Referrer-Policy") == "no-referrer", str(dict(hdrs)))
+# XSS: stored payload must come back as data (frontend escapes with esc()); API must not execute/reflect raw HTML content-type
+s, mx = call("POST", "/api/menu", {"name": "<script>alert(1)</script>", "category": "Test",
+    "price": 10, "veg": 1, "available": 1, "stock": 5}, token=admin)
+s, menu = call("GET", "/api/menu", token=admin)
+xss = [m for m in menu if "alert(1)" in m["name"]]
+check("XSS payload stored as plain data", len(xss) == 1)
+import pathlib as _pl
+appjs = (_pl.Path(__file__).parent / "static" / "app.js").read_text()
+check("frontend escapes menu names (esc)", "esc(m.name)" in appjs and "esc(p.customer_name" in appjs)
+if xss: call("DELETE", f"/api/menu/{xss[0]['id']}", token=admin)
+# SQL injection attempts fail safely
+s, d = call("POST", "/api/owner/login", {"username": "owner' OR '1'='1", "password": "x"})
+check("SQL injection on owner login fails", s == 401)
+import urllib.parse as _up
+s, d = call("GET", "/api/payments?q=" + _up.quote("' OR 1=1 --"), token=admin)
+check("SQL injection on payment search returns nothing", s == 200 and d["summary"]["count"] == 0, str(d)[:200])
+s, d = call("POST", "/api/open", {"code": "SPICE' OR '1'='1", "passcode": "x"})
+check("SQL injection on restaurant code fails", s in (401, 404))
+# invalid UPI rejected in settings
+s, st = call("GET", "/api/settings", token=admin)
+bad = dict(st); bad["upi_id"] = "not a upi!!"
+s, d = call("PUT", "/api/settings", bad, token=admin)
+check("invalid UPI ID rejected", s == 400, str(d))
+# display shows payee name + UPI id
+s, o7 = call("POST", "/api/orders", {"type": "takeaway",
+    "items": [{"menu_item_id": paneer["id"], "qty": 1}]}, token=cashier)
+s, d = call("POST", f"/api/orders/{o7['id']}/display", {}, token=cashier)
+check("display response shows payee + UPI", s == 200 and d.get("upi_id") == "spicevilla@okbank"
+      and "Spice Villa" in d.get("payee_name", ""), str(d))
+s, disp = call("GET", "/api/display/SPICE")
+check("customer display shows payee + UPI", disp.get("upi_id") == "spicevilla@okbank"
+      and "spicevilla%40okbank" in disp.get("qr_payload", ""), str(disp))
+call("POST", f"/api/orders/{o7['id']}/pay", {"amount": o7["total"], "method": "upi"}, token=cashier)
+# logout invalidates session
+s, d = call("POST", "/api/staff/login", {"code": "SPICE", "staff_id": staff["Gowtham"]["id"], "pin": "3334"})
+tmp_tok = d["token"]
+call("POST", "/api/logout", {}, token=tmp_tok)
+s, d = call("GET", "/api/dashboard", token=tmp_tok)
+check("logout invalidates session", s == 401)
+# cross-restaurant: payment history of TEST2 still separate (admin2 from earlier, may be deactivated restaurant)
+# rate limit: hammer a fake restaurant code (does not affect real logins)
+codes = []
+for _ in range(35):
+    s, d = call("POST", "/api/open", {"code": "FAKE99", "passcode": "x"})
+    codes.append(s)
+check("rate limit triggers on repeated attempts", 429 in codes, str(codes[-5:]))
+s, d = call("GET", "/api/health")
+check("app still healthy after attacks", s == 200 and d.get("ok"))
+
+
+print("== forgot PIN / password recovery ==")
+# owner resets Admin PIN
+s, rests = call("GET", "/api/owner/restaurants", token=owner)
+spice = next(r for r in rests if r["code"] == "SPICE")
+s, slist = call("GET", f"/api/owner/restaurants/{spice['id']}/staff", token=owner)
+check("owner lists staff for PIN reset", s == 200 and len(slist) == 7)
+vamsi_id = next(x["id"] for x in slist if x["name"] == "Vamsi")
+s, d = call("POST", f"/api/owner/restaurants/{spice['id']}/staff/{vamsi_id}/reset-pin",
+            {"pin": "4321"}, token=owner)
+check("owner resets admin PIN", s == 200 and d["temporary_pin"] == "4321", str(d))
+s, d = call("POST", "/api/staff/login", {"code": "SPICE", "staff_id": vamsi_id, "pin": "1111"})
+check("old admin PIN fails after reset", s == 401)
+s, d = call("POST", "/api/staff/login", {"code": "SPICE", "staff_id": vamsi_id, "pin": "4321"})
+check("temp PIN works and forces change", s == 200 and d["must_change"] is True, str(d))
+admin = d["token"]
+s, d = call("POST", "/api/staff/pin", {"current": "4321", "new": "1111"}, token=admin)
+check("admin sets own PIN again", s == 200)
+s, d = call("POST", f"/api/owner/restaurants/{spice['id']}/staff/{vamsi_id}/reset-pin",
+            {"pin": "4321"}, token=cashier)
+check("non-owner cannot reset PINs via owner route", s == 403)
+# admin resets another staff PIN (existing flow verified)
+gowtham_id = next(x["id"] for x in slist if x["name"] == "Gowtham")
+s, d = call("PUT", f"/api/staff/{gowtham_id}",
+            {"name": "Gowtham", "role": "Cashier", "shift": "Flexible", "pin": "9876"}, token=admin)
+s, d = call("POST", "/api/staff/login", {"code": "SPICE", "staff_id": gowtham_id, "pin": "9876"})
+check("admin resets staff PIN, forced change", s == 200 and d["must_change"] is True)
+call("POST", "/api/staff/pin", {"current": "9876", "new": "3334"}, token=d["token"])
+# owner recovery code: generate, recover, code is one-time, restore
+s, d = call("POST", "/api/owner/recovery-code", {}, token=owner)
+rcode = d["recovery_code"]
+check("recovery code generated", s == 200 and len(rcode) == 19, str(d))
+s, d = call("POST", "/api/owner/recover",
+            {"username": "owner", "recovery_code": "AAAA-BBBB-CCCC-DDDD", "new_password": "hacked123"})
+check("wrong recovery code rejected", s == 401)
+s, d = call("POST", "/api/owner/recover",
+            {"username": "owner", "recovery_code": rcode, "new_password": "newowner456"})
+check("recovery code resets owner password", s == 200, str(d))
+s, d = call("POST", "/api/owner/login", {"username": "owner", "password": "owner123"})
+check("old owner password fails", s == 401)
+s, d = call("POST", "/api/owner/recover",
+            {"username": "owner", "recovery_code": rcode, "new_password": "again12345"})
+check("recovery code is one-time only", s == 401)
+s, d = call("POST", "/api/owner/login", {"username": "owner", "password": "newowner456"})
+check("new owner password works", s == 200 and d.get("token")); owner = d["token"]
+s, d = call("POST", "/api/owner/recovery-code", {}, token=owner)
+call("POST", "/api/owner/recover",
+     {"username": "owner", "recovery_code": d["recovery_code"], "new_password": "owner123"})
+s, d = call("POST", "/api/owner/login", {"username": "owner", "password": "owner123"})
+check("owner password restored for seed state", s == 200); owner = d["token"]
+# reset_owner.py script on the same test DB (server-side only)
+import os as _os, subprocess as _sp, pathlib as _pl2
+_test_db = _os.environ.get("SPICE_DB", "")
+if _test_db:
+    env = dict(_os.environ)
+    r = _sp.run([_os.sys.executable, str(_pl2.Path(__file__).parent / "reset_owner.py"),
+                 "--password", "scriptpass789"], capture_output=True, text=True, env=env)
+    check("reset_owner.py runs", r.returncode == 0, r.stdout + r.stderr)
+    s, d = call("POST", "/api/owner/login", {"username": "owner", "password": "scriptpass789"})
+    check("script-reset password works", s == 200); owner = d["token"]
+    r = _sp.run([_os.sys.executable, str(_pl2.Path(__file__).parent / "reset_owner.py"),
+                 "--password", "owner123"], capture_output=True, text=True, env=env)
+    s, d = call("POST", "/api/owner/login", {"username": "owner", "password": "owner123"})
+    check("owner password restored after script test", s == 200); owner = d["token"]
+else:
+    print("  SKIP reset_owner.py (SPICE_DB not set for test process)")
+
+print(f"\n{passed} passed, {failed} failed")
+raise SystemExit(1 if failed else 0)

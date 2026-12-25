@@ -1,0 +1,1209 @@
+"use strict";
+const $ = s => document.querySelector(s);
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const inr = n => "₹" + Number(n || 0).toLocaleString("en-IN", {maximumFractionDigits: 2});
+let S = JSON.parse(localStorage.getItem("sv_session") || "null"); // {token, staff, restaurant, code}
+let OWNER = JSON.parse(localStorage.getItem("sv_owner") || "null");
+let pollTimer = null;
+
+function toast(msg) {
+  const t = $("#toast"); t.textContent = msg; t.classList.add("show");
+  clearTimeout(t._h); t._h = setTimeout(() => t.classList.remove("show"), 2800);
+}
+async function api(path, opts = {}, token) {
+  const headers = {"Content-Type": "application/json"};
+  const tok = token || (S && S.token);
+  if (tok) headers.Authorization = "Bearer " + tok;
+  const r = await fetch(path, {...opts, headers,
+    body: opts.body ? JSON.stringify(opts.body) : undefined});
+  let data = null; try { data = await r.json(); } catch {}
+  if (!r.ok) throw new Error((data && data.detail) || "Something went wrong. Try again.");
+  return data;
+}
+const GET = p => api(p);
+const POST = (p, body) => api(p, {method: "POST", body});
+const PUT = (p, body) => api(p, {method: "PUT", body});
+const DEL = p => api(p, {method: "DELETE"});
+function errBox(e) { return `<div class="error-box">${esc(e.message || e)}</div>`; }
+function loading(el) { el.innerHTML = `<div class="skeleton">Loading…</div>`; }
+function modal(html) {
+  $("#modal-root").innerHTML = `<div class="modal-back" onclick="if(event.target===this)closeModal()">
+    <div class="modal">${html}</div></div>`;
+}
+function closeModal() { $("#modal-root").innerHTML = ""; }
+function statusBadge(st) {
+  const map = {new:"warn",preparing:"warn",ready:"ok",served:"ok",billed:"warn",paid:"ok",
+    cancelled:"bad",pending:"warn",done:"grey",booked:"ok",seated:"ok","no-show":"bad",free:"ok",occupied:"warn"};
+  return `<span class="badge ${map[st] || "grey"}">${esc(st)}</span>`;
+}
+function initials(name) { return name.split(" ").map(w => w[0]).slice(0, 2).join("").toUpperCase(); }
+
+/* ================= routing ================= */
+function route() {
+  clearInterval(pollTimer);
+  const p = location.pathname;
+  let m;
+  if (m = p.match(/^\/order\/([\w-]+)/)) return publicOrder(m[1].toUpperCase());
+  if (m = p.match(/^\/book\/([\w-]+)/)) return publicBook(m[1].toUpperCase());
+  if (m = p.match(/^\/display\/([\w-]+)/)) return displayScreen(m[1].toUpperCase());
+  if (p === "/owner") return ownerScreen();
+  if (S && S.token) return appShell("dashboard");
+  landing();
+}
+window.addEventListener("popstate", route);
+
+/* ================= landing / staff login ================= */
+function landing(prefillCode = "") {
+  $("#app").innerHTML = `
+  <div class="auth-wrap"><div class="auth-card">
+    <div class="logo-badge" style="margin:0 auto .8rem">SV</div>
+    <h1>Spice Villa's Kitchen</h1>
+    <p class="muted">Smart Restaurant OS</p>
+    <div id="land-err"></div>
+    <label style="text-align:left;display:block">Restaurant code</label>
+    <input id="rest-code" placeholder="e.g. SPICE" value="${esc(prefillCode)}" autocapitalize="characters">
+    <label style="text-align:left;display:block">Restaurant passcode</label>
+    <input id="rest-pass" type="password" placeholder="Passcode">
+    <button class="btn block" id="open-btn" onclick="openRestaurant()">Open Restaurant</button>
+    <button class="btn secondary block" id="install-btn" style="display:none;margin-top:.7rem"
+      onclick="installApp()">📲 Install App</button>
+    <p class="small muted" style="margin-top:1.1rem">
+      Customer? Use your restaurant's order link.<br>
+      <a href="/owner" onclick="event.preventDefault();history.pushState({},'', '/owner');route()">Owner sign in</a>
+    </p>
+  </div></div>`;
+  $("#rest-pass").addEventListener("keydown", e => { if (e.key === "Enter") openRestaurant(); });
+}
+async function installApp() {
+  if (window.deferredInstall) { deferredInstall.prompt(); }
+  else toast("Use browser menu → Add to Home screen");
+}
+async function openRestaurant() {
+  const code = $("#rest-code").value.trim().toUpperCase(), pass = $("#rest-pass").value;
+  const btn = $("#open-btn"); btn.disabled = true; btn.innerHTML = '<span class="spinner"></span> Opening…';
+  try {
+    const d = await POST("/api/open", {code, passcode: pass});
+    staffSelect(code, d.restaurant, d.staff);
+  } catch (e) {
+    $("#land-err").innerHTML = errBox(e);
+    btn.disabled = false; btn.textContent = "Open Restaurant";
+  }
+}
+function staffSelect(code, restaurant, staff) {
+  $("#app").innerHTML = `
+  <div class="auth-wrap"><div class="auth-card" style="max-width:560px">
+    <div class="logo-badge small" style="margin:0 auto .6rem">SV</div>
+    <h1>${esc(restaurant.name)}</h1>
+    <p class="muted">${esc(restaurant.location || "Select your profile to sign in")}</p>
+    <div class="staff-grid">
+      ${staff.map(s => `<div class="staff-tile" onclick='pinPad(${JSON.stringify(code)},${JSON.stringify(restaurant)},${JSON.stringify(s)})'>
+        <div class="avatar">${initials(s.name)}</div><b>${esc(s.name)}</b>
+        <div class="small muted">${esc(s.role)} · ${esc(s.shift)} shift</div></div>`).join("")}
+    </div>
+    <button class="btn ghost" onclick="landing('${esc(code)}')">← Different restaurant</button>
+  </div></div>`;
+}
+let pinBuf = "";
+function pinPad(code, restaurant, staff) {
+  pinBuf = "";
+  $("#app").innerHTML = `
+  <div class="auth-wrap"><div class="auth-card">
+    <div class="staff-tile" style="cursor:default;border:0">
+      <div class="avatar">${initials(staff.name)}</div><b>${esc(staff.name)}</b>
+      <div class="small muted">${esc(staff.role)} · ${esc(staff.shift)} shift</div></div>
+    <div id="pin-err"></div>
+    <div class="pin-dots" id="pin-dots">${"<span></span>".repeat(4)}</div>
+    <div class="pin-pad">
+      ${[1,2,3,4,5,6,7,8,9].map(n => `<button onclick="pinKey('${n}')">${n}</button>`).join("")}
+      <button onclick="openRestaurantBack('${esc(code)}')">←</button>
+      <button onclick="pinKey('0')">0</button>
+      <button onclick="pinKey('back')">⌫</button>
+    </div>
+    <p class="small muted">4-digit PIN · 5 wrong tries locks for 15 minutes</p>
+  </div></div>`;
+  window._pinCtx = {code, restaurant, staff};
+}
+async function openRestaurantBack(code) {
+  // re-open staff list without passcode: keep last list in memory
+  if (window._lastStaff && window._lastStaff.code === code)
+    staffSelect(code, window._lastStaff.restaurant, window._lastStaff.staff);
+  else landing(code);
+}
+const _origStaffSelect = staffSelect;
+staffSelect = function(code, restaurant, staff) {
+  window._lastStaff = {code, restaurant, staff};
+  _origStaffSelect(code, restaurant, staff);
+};
+async function pinKey(k) {
+  if (k === "back") pinBuf = pinBuf.slice(0, -1);
+  else if (pinBuf.length < 4) pinBuf += k;
+  [...$("#pin-dots").children].forEach((d, i) => d.classList.toggle("filled", i < pinBuf.length));
+  if (pinBuf.length === 4) {
+    const {code, restaurant, staff} = window._pinCtx;
+    try {
+      const d = await POST("/api/staff/login", {code, staff_id: staff.id, pin: pinBuf});
+      S = {token: d.token, staff: d.staff, restaurant: d.restaurant, code};
+      localStorage.setItem("sv_session", JSON.stringify(S));
+      toast(`Welcome, ${d.staff.name}`);
+      appShell("dashboard");
+      if (d.must_change) setTimeout(() => changePinModal(true), 400);
+    } catch (e) {
+      $("#pin-err").innerHTML = errBox(e); pinBuf = "";
+      [...$("#pin-dots").children].forEach(d => d.classList.remove("filled"));
+    }
+  }
+}
+function changePinModal(forced = false) {
+  modal(`<h2>${forced ? "Set your own PIN" : "Change PIN"}</h2>
+    ${forced ? '<p class="muted">You are using a temporary PIN. Please set your own 4-digit PIN now.</p>' : ""}
+    <div id="cp-err"></div>
+    <label>Current PIN</label><input id="cp-cur" inputmode="numeric" maxlength="4" type="password">
+    <label>New PIN (4 digits)</label><input id="cp-new" inputmode="numeric" maxlength="4" type="password">
+    <div class="row"><button class="btn" onclick="doChangePin()">Save PIN</button>
+    ${forced ? "" : '<button class="btn ghost" onclick="closeModal()">Cancel</button>'}</div>`);
+}
+async function doChangePin() {
+  try {
+    await POST("/api/staff/pin", {current: $("#cp-cur").value, new: $("#cp-new").value});
+    closeModal(); toast("PIN changed ✓");
+  } catch (e) { $("#cp-err").innerHTML = errBox(e); }
+}
+async function logout() {
+  try { await POST("/api/logout", {}); } catch {}
+  S = null; localStorage.removeItem("sv_session"); landing();
+}
+
+/* ================= app shell ================= */
+const NAV = [
+  ["dashboard", "🏠", "Home", ["Admin","Manager","Cashier","Waiter","Kitchen"]],
+  ["orders", "🧾", "Orders", ["Admin","Manager","Cashier","Waiter"]],
+  ["neworder", "➕", "New Order", ["Admin","Manager","Cashier","Waiter"]],
+  ["kitchen", "👨‍🍳", "Kitchen", ["Admin","Manager","Kitchen"]],
+  ["tables", "🪑", "Tables", ["Admin","Manager","Cashier","Waiter"]],
+  ["menu", "🍽️", "Menu", ["Admin","Manager","Cashier","Waiter","Kitchen"]],
+  ["reservations", "📅", "Bookings", ["Admin","Manager","Cashier"]],
+  ["staff", "👥", "Staff", ["Admin","Manager"]],
+  ["attendance", "🕐", "Attendance", ["Admin","Manager","Cashier","Waiter","Kitchen"]],
+  ["reports", "📊", "Reports", ["Admin","Cashier"]],
+  ["payments", "💳", "Payments", ["Admin","Cashier"]],
+  ["settings", "⚙️", "Settings", ["Admin"]],
+];
+let currentScreen = "dashboard";
+function appShell(screen) {
+  currentScreen = screen;
+  const role = S.staff.role;
+  const nav = NAV.filter(n => n[3].includes(role));
+  $("#app").innerHTML = `<div class="shell">
+    <aside class="sidebar">
+      <div class="brand"><div class="logo-badge small">SV</div>
+        <div><b>${esc(S.restaurant.name)}</b><span class="small">${esc(S.staff.name)} · ${esc(role)}</span></div></div>
+      ${nav.map(n => `<button class="nav-item ${n[0] === screen ? "active" : ""}" onclick="appShell('${n[0]}')">${n[1]} ${n[2]}</button>`).join("")}
+      <button class="nav-item" onclick="changePinModal()">🔑 Change PIN</button>
+      <button class="nav-item" onclick="logout()">🔒 Lock / Sign out</button>
+    </aside>
+    <main class="main">
+      <div class="topbar"><div><b>${esc(S.restaurant.name)}</b>
+        <span class="muted small"> · ${esc(S.staff.name)} (${esc(role)})</span></div>
+        <div class="row">
+          <button class="btn ghost small" onclick="showNotifications()">🔔</button>
+          <button class="btn ghost small" onclick="logout()">🔒 Lock</button>
+        </div></div>
+      <div id="screen"></div>
+    </main>
+    <nav class="bottom-nav">
+      ${nav.map(n => `<button class="${n[0] === screen ? "active" : ""}" onclick="appShell('${n[0]}')">
+        <span class="ic">${n[1]}</span>${n[2]}</button>`).join("")}
+    </nav>
+  </div>`;
+  const el = $("#screen"); loading(el);
+  ({dashboard: scrDashboard, orders: scrOrders, neworder: scrNewOrder, kitchen: scrKitchen,
+    tables: scrTables, menu: scrMenu, reservations: scrReservations, staff: scrStaff,
+    attendance: scrAttendance, reports: scrReports, payments: scrPayments,
+    settings: scrSettings}[screen] || scrDashboard)(el)
+    .catch(e => { el.innerHTML = errBox(e); });
+}
+async function showNotifications() {
+  modal(`<h2>🔔 Notifications</h2><div id="notif-list"><div class="skeleton">Loading…</div></div>
+    <button class="btn ghost" onclick="closeModal()">Close</button>`);
+  try {
+    const list = await GET("/api/notifications");
+    $("#notif-list").innerHTML = list.length
+      ? list.map(n => `<div class="menu-item"><span>${esc(n.message)}</span>
+          <span class="small muted">${esc(n.created.slice(11, 16))}</span></div>`).join("")
+      : `<div class="empty"><span class="big">🔔</span>No notifications yet</div>`;
+  } catch (e) { $("#notif-list").innerHTML = errBox(e); }
+}
+
+/* ================= screens ================= */
+async function scrDashboard(el) {
+  const d = await GET("/api/dashboard");
+  const cards = [];
+  if (d.today_amount !== undefined)
+    cards.push(["💰 Today's amount", inr(d.today_amount), `${d.today_orders} orders today`]);
+  cards.push(["🧾 Active orders", d.active_orders, "not yet paid"]);
+  cards.push(["👨‍🍳 Kitchen pending", d.kitchen_pending, "tickets"]);
+  cards.push(["🪑 Tables free", d.tables_free, "ready for guests"]);
+  cards.push(["📅 Bookings today", d.today_reservations, "reservations"]);
+  if (d.my_orders !== undefined) cards.push(["🙋 My orders", d.my_orders, `${d.unread} new notifications`]);
+  el.innerHTML = `<h1>Namaste, ${esc(d.name)} 🙏</h1>
+    <div class="card spread"><div><b>Online orders</b>
+      <div class="small muted">${d.online_on ? "Customers can order online" : "Online ordering is closed"}</div></div>
+      ${S.staff.role === "Admin"
+        ? `<label class="switch"><input type="checkbox" ${d.online_on ? "checked" : ""}
+             onchange="toggleOnline(this.checked)"><span class="track"></span></label>`
+        : statusBadge(d.online_on ? "ready" : "cancelled").replace(/ready|cancelled/, d.online_on ? "ON" : "OFF")}
+    </div>
+    <div class="grid c2">${cards.map(c => `<div class="card stat"><div class="muted small">${c[0]}</div>
+      <div class="num">${c[1]}</div><div class="small muted">${c[2]}</div></div>`).join("")}</div>
+    <div class="row">
+      ${["Admin","Manager","Cashier","Waiter"].includes(S.staff.role)
+        ? `<button class="btn" onclick="appShell('neworder')">➕ New Order</button>
+           <button class="btn secondary" onclick="appShell('orders')">🧾 View Orders</button>` : ""}
+      ${["Admin","Manager","Kitchen"].includes(S.staff.role)
+        ? `<button class="btn secondary" onclick="appShell('kitchen')">👨‍🍳 Kitchen</button>` : ""}
+    </div>
+    <p class="small muted" style="margin-top:1.2rem">Customer links —
+      Order: <a href="/order/${S.code}" target="_blank">/order/${S.code}</a> ·
+      Book table: <a href="/book/${S.code}" target="_blank">/book/${S.code}</a> ·
+      QR display: <a href="/display/${S.code}" target="_blank">/display/${S.code}</a></p>`;
+}
+async function toggleOnline(on) {
+  try { await POST(`/api/settings/online/${on ? 1 : 0}`, {});
+    toast(on ? "Online orders ON ✓" : "Online orders OFF"); appShell("dashboard");
+  } catch (e) { toast(e.message); }
+}
+
+let orderFilter = "";
+async function scrOrders(el) {
+  const orders = await GET("/api/orders" + (orderFilter ? `?status=${orderFilter}` : ""));
+  const filters = ["", "new", "preparing", "ready", "served", "billed", "paid"];
+  el.innerHTML = `<div class="spread"><h1>${S.staff.role === "Waiter" ? "My Orders" : "Orders"}</h1>
+    <button class="btn small" onclick="appShell('neworder')">➕ New</button></div>
+    <div class="row" style="margin-bottom:1rem">${filters.map(f =>
+      `<button class="btn small ${orderFilter === f ? "" : "ghost"}"
+        onclick="orderFilter='${f}';appShell('orders')">${f || "All"}</button>`).join("")}</div>
+    ${orders.length ? orders.map(o => `
+      <div class="card" onclick="orderDetail(${o.id})" style="cursor:pointer">
+        <div class="spread"><b>${esc(o.code)}</b>${statusBadge(o.status)}</div>
+        <div class="small muted">Token ${o.token} · ${esc(o.type)}${o.table_name ? " · Table " + esc(o.table_name) : ""}
+          ${o.customer_name ? " · " + esc(o.customer_name) : ""}${o.waiter_name ? " · " + esc(o.waiter_name) : ""}
+          · ${esc(o.created.slice(11, 16))}</div>
+        <div class="small">${o.items.map(i => `${i.qty}× ${esc(i.name)}`).join(", ")}</div>
+        ${o.total !== undefined ? `<div class="spread" style="margin-top:.4rem">
+          <span>Total <b>${inr(o.total)}</b></span>
+          <span class="${o.balance > 0 ? "" : "muted"}">Balance <b>${inr(o.balance)}</b></span></div>` : ""}
+      </div>`).join("")
+    : `<div class="empty"><span class="big">🧾</span>No orders here yet.<br>
+       <button class="btn" style="margin-top:1rem" onclick="appShell('neworder')">➕ Create order</button></div>`}`;
+}
+
+/* ---- new order / item picker ---- */
+let cart = {}; let menuCache = [];
+function cartItems() {
+  return Object.entries(cart).filter(([, q]) => q > 0)
+    .map(([id, qty]) => ({menu_item_id: Number(id), qty}));
+}
+function menuPickerHTML(showPrices = true) {
+  const cats = [...new Set(menuCache.map(m => m.category))];
+  return cats.map(cat => `<div class="cat-title"><b>${esc(cat)}</b></div>` +
+    menuCache.filter(m => m.category === cat).map(m => `
+    <div class="menu-item"><div>
+      <span class="veg-dot ${m.veg ? "" : "nonveg"}"></span><b>${esc(m.name)}</b>
+      ${showPrices && m.price !== undefined ? `<div class="small muted">${inr(m.price)}</div>` : ""}
+      ${!m.available ? '<span class="badge bad">Unavailable</span>' : ""}
+    </div>
+    <div class="qty-ctl">
+      <button onclick="cartQty(${m.id},-1)" ${!m.available ? "disabled" : ""}>−</button>
+      <b id="qty-${m.id}">${cart[m.id] || 0}</b>
+      <button onclick="cartQty(${m.id},1)" ${!m.available ? "disabled" : ""}>+</button>
+    </div></div>`).join("")).join("");
+}
+function cartQty(id, delta) {
+  cart[id] = Math.max(0, (cart[id] || 0) + delta);
+  const el = document.getElementById("qty-" + id); if (el) el.textContent = cart[id];
+  const tot = document.getElementById("cart-total");
+  if (tot) {
+    const sum = cartItems().reduce((a, i) => {
+      const m = menuCache.find(x => x.id === i.menu_item_id);
+      return a + (m && m.price ? m.price * i.qty : 0);
+    }, 0);
+    const n = cartItems().reduce((a, i) => a + i.qty, 0);
+    tot.textContent = n ? `${n} item(s) · ${inr(sum)} + GST` : "Cart is empty";
+  }
+}
+async function scrNewOrder(el) {
+  cart = {};
+  const [menu, tables, waiters] = await Promise.all([
+    GET("/api/menu"), GET("/api/tables"),
+    ["Admin","Manager","Cashier"].includes(S.staff.role) ? GET("/api/waiters") : Promise.resolve([])]);
+  menuCache = menu;
+  el.innerHTML = `<h1>New Order</h1><div class="card">
+    <label>Order type</label>
+    <select id="no-type" onchange="document.getElementById('no-table-wrap').style.display=this.value==='dinein'?'block':'none'">
+      <option value="dinein">Dine-in</option><option value="takeaway">Takeaway</option></select>
+    <div id="no-table-wrap"><label>Table</label>
+      <select id="no-table"><option value="">— Select table —</option>
+      ${tables.map(t => `<option value="${t.id}">${esc(t.name)} (${t.seats} seats)${t.status === "occupied" ? " · occupied" : ""}</option>`).join("")}
+      </select></div>
+    ${waiters.length ? `<label>Assign waiter</label><select id="no-waiter">
+      <option value="">— Unassigned —</option>
+      ${waiters.map(w => `<option value="${w.id}">${esc(w.name)} (${esc(w.shift)})</option>`).join("")}</select>` : ""}
+    <label>Customer name (optional)</label><input id="no-name" placeholder="Guest name">
+    <label>Phone (optional)</label><input id="no-phone" inputmode="tel" placeholder="Phone">
+    </div>
+    <div class="card"><h2>Menu</h2>${menuPickerHTML()}</div>
+    <div class="card spread" style="position:sticky;bottom:84px">
+      <b id="cart-total">Cart is empty</b>
+      <button class="btn" id="no-submit" onclick="submitOrder()">Send to Kitchen ➜</button>
+    </div>`;
+}
+async function submitOrder() {
+  const items = cartItems();
+  if (!items.length) return toast("Add at least one item");
+  const type = $("#no-type").value;
+  const tableId = type === "dinein" && $("#no-table").value ? Number($("#no-table").value) : null;
+  if (type === "dinein" && !tableId) return toast("Select a table for dine-in");
+  const btn = $("#no-submit"); btn.disabled = true; btn.innerHTML = '<span class="spinner"></span> Sending…';
+  try {
+    const o = await POST("/api/orders", {type, table_id: tableId,
+      waiter_id: $("#no-waiter") && $("#no-waiter").value ? Number($("#no-waiter").value) : null,
+      customer_name: $("#no-name").value, phone: $("#no-phone").value, items});
+    toast(`Order ${o.code} sent to kitchen ✓`);
+    orderDetail(o.id);
+  } catch (e) { toast(e.message); btn.disabled = false; btn.textContent = "Send to Kitchen ➜"; }
+}
+
+/* ---- order detail / billing ---- */
+async function orderDetail(oid) {
+  const el = $("#screen"); loading(el);
+  try {
+    const o = await GET(`/api/orders/${oid}`);
+    const role = S.staff.role, canBill = ["Admin", "Cashier"].includes(role);
+    el.innerHTML = `
+    <button class="btn ghost small" onclick="appShell('orders')">← Orders</button>
+    <div class="spread" style="margin-top:.6rem"><h1>${esc(o.code)}</h1>${statusBadge(o.status)}</div>
+    <p class="muted">Token ${o.token} · ${esc(o.type)}${o.table_name ? " · Table " + esc(o.table_name) : ""}
+      ${o.customer_name ? " · " + esc(o.customer_name) : ""}${o.phone ? " · " + esc(o.phone) : ""}
+      ${o.waiter_name ? " · Waiter: " + esc(o.waiter_name) : ""}</p>
+    <div class="card"><h2>Items</h2>
+      ${o.items.map(i => `<div class="menu-item"><span>${i.qty}× <b>${esc(i.name)}</b>
+        ${i.note ? `<span class="small muted">(${esc(i.note)})</span>` : ""}</span>
+        ${i.price !== undefined ? `<span>${inr(i.price * i.qty)}</span>` : ""}</div>`).join("")}
+      ${o.total !== undefined ? `
+        <div class="menu-item"><span class="muted">Subtotal</span><span>${inr(o.subtotal)}</span></div>
+        ${o.discount ? `<div class="menu-item"><span class="muted">Discount (${o.discount_percent}%)</span><span>−${inr(o.discount)}</span></div>` : ""}
+        <div class="menu-item"><span class="muted">GST (${o.gst_percent}%)</span><span>${inr(o.gst)}</span></div>
+        <div class="menu-item"><b>Total</b><b>${inr(o.total)}</b></div>
+        <div class="menu-item"><span class="muted">Paid</span><span>${inr(o.paid)}</span></div>
+        <div class="menu-item"><b>Balance due</b><b style="color:${o.balance > 0 ? "var(--bad)" : "var(--ok)"}">${inr(o.balance)}</b></div>` : ""}
+    </div>
+    ${o.payments && o.payments.length ? `<div class="card"><h2>💳 Payments received</h2>
+      ${o.payments.map(p => `<div class="menu-item"><span><b>${inr(p.amount)}</b>
+        · ${esc(p.method.toUpperCase())} · by ${esc(p.by_staff || "—")}</span>
+        <span class="small muted">${esc(p.created.replace("T", " "))}</span></div>`).join("")}
+    </div>` : ""}
+    <div class="row">
+      ${o.status !== "paid" && o.status !== "cancelled" ? `
+        <button class="btn secondary" onclick="addItemsModal(${o.id})">➕ Add items</button>
+        <button class="btn secondary" onclick="setOrderStatus(${o.id},'served')">🍽️ Served</button>
+        ${["Admin","Manager","Cashier"].includes(role)
+          ? `<button class="btn secondary" onclick="assignModal(${o.id})">🙋 Assign waiter</button>` : ""}
+        ${["Admin","Manager"].includes(role)
+          ? `<button class="btn danger" onclick="if(confirm('Cancel this order?'))setOrderStatus(${o.id},'cancelled')">Cancel order</button>` : ""}
+      ` : ""}
+    </div>
+    ${canBill && o.status !== "paid" && o.status !== "cancelled" ? `
+    <div class="card" style="margin-top:1rem"><h2>💳 Billing & Payment</h2>
+      <div class="row">
+        <div style="flex:1;min-width:150px"><label>Discount %</label>
+          <input id="bill-discount" type="number" min="0" max="100" value="${o.discount_percent}"></div>
+        <button class="btn secondary" style="margin-top:1.2rem" onclick="applyDiscount(${o.id})">Apply discount</button>
+      </div>
+      <div class="row">
+        <button class="btn" onclick="sendToDisplay(${o.id})">📺 Send QR to customer display</button>
+        <button class="btn secondary" onclick="showQrModal(${o.id})">📱 Show QR here</button>
+        <button class="btn ghost" onclick="printBill(${o.id})">🖨️ Print bill</button>
+      </div>
+      <div id="bill-msg"></div>
+      <h3>Record payment</h3>
+      <div class="row">
+        <div style="flex:1;min-width:140px"><label>Amount</label>
+          <input id="pay-amount" type="number" step="0.01" value="${o.balance}"></div>
+        <div style="flex:1;min-width:140px"><label>Method</label>
+          <select id="pay-method"><option value="upi">UPI / QR</option>
+          <option value="cash">Cash</option><option value="card">Card</option></select></div>
+        <button class="btn ok" style="margin-top:1.2rem" onclick="recordPayment(${o.id})">✓ Payment received</button>
+      </div>
+      <p class="small muted">Customer scans the QR, exact amount shows on their phone.
+        After money reaches your UPI, tap “Payment received”.</p>
+    </div>` : ""}
+    <div id="print-area"></div>`;
+  } catch (e) { el.innerHTML = errBox(e); }
+}
+async function setOrderStatus(oid, status) {
+  try { await POST(`/api/orders/${oid}/status`, {status}); toast("Updated ✓"); orderDetail(oid); }
+  catch (e) { toast(e.message); }
+}
+async function addItemsModal(oid) {
+  cart = {}; menuCache = await GET("/api/menu");
+  modal(`<h2>➕ Add items</h2><p class="muted small">Add-on items go to kitchen as a new ticket.
+    Bill stays one consolidated bill.</p>
+    <div style="max-height:46dvh;overflow:auto">${menuPickerHTML()}</div>
+    <div class="spread" style="margin-top:1rem"><b id="cart-total">Cart is empty</b>
+    <button class="btn" onclick="submitAddItems(${oid})">Send add-on to kitchen</button></div>
+    <button class="btn ghost" style="margin-top:.6rem" onclick="closeModal()">Cancel</button>`);
+}
+async function submitAddItems(oid) {
+  const items = cartItems();
+  if (!items.length) return toast("Add at least one item");
+  try {
+    await POST(`/api/orders/${oid}/items`, items);
+    closeModal(); toast("Add-on sent to kitchen ✓"); orderDetail(oid);
+  } catch (e) { toast(e.message); }
+}
+async function assignModal(oid) {
+  const waiters = await GET("/api/waiters");
+  modal(`<h2>🙋 Assign waiter</h2>
+    ${waiters.length ? waiters.map(w => `<button class="btn secondary block" style="margin-bottom:.6rem"
+      onclick="doAssign(${oid},${w.id})">${esc(w.name)} (${esc(w.shift)} shift)</button>`).join("")
+    : `<div class="empty">No waiters yet. Add staff first.</div>`}
+    <button class="btn ghost" onclick="closeModal()">Cancel</button>`);
+}
+async function doAssign(oid, wid) {
+  try { await POST(`/api/orders/${oid}/assign`, {waiter_id: wid});
+    closeModal(); toast("Waiter assigned ✓"); orderDetail(oid);
+  } catch (e) { toast(e.message); }
+}
+async function applyDiscount(oid) {
+  try {
+    await POST(`/api/orders/${oid}/discount`, {discount_percent: Number($("#bill-discount").value || 0)});
+    toast("Discount applied ✓"); orderDetail(oid);
+  } catch (e) { toast(e.message); }
+}
+async function sendToDisplay(oid) {
+  try {
+    const d = await POST(`/api/orders/${oid}/display`, {});
+    $("#bill-msg").innerHTML = `<div class="ok-box">📺 QR for ${inr(d.amount)} is now on the customer display
+      (<a href="/display/${S.code}" target="_blank">/display/${S.code}</a>). It clears after payment.</div>`;
+  } catch (e) { $("#bill-msg").innerHTML = errBox(e); }
+}
+async function showQrModal(oid) {
+  try {
+    const d = await POST(`/api/orders/${oid}/display`, {});
+    modal(`<div class="center"><h2>Scan & Pay</h2>
+      <div class="display-amount">${inr(d.amount)}</div>
+      <img class="display-qr" src="/api/qr?data=${encodeURIComponent(d.qr_payload)}" alt="UPI QR">
+      <p class="muted">Paying to <b>${esc(d.payee_name || S.restaurant.name)}</b> · ${esc(d.upi_id || "")}<br>Amount is prefilled in customer's UPI app</p>
+      <button class="btn" onclick="closeModal()">Done</button></div>`);
+  } catch (e) { toast(e.message); }
+}
+async function recordPayment(oid) {
+  try {
+    const d = await POST(`/api/orders/${oid}/pay`,
+      {amount: Number($("#pay-amount").value), method: $("#pay-method").value});
+    toast(d.balance <= 0.01 ? "Paid in full ✓ Table freed" : `Payment recorded. Balance ${inr(d.balance)}`);
+    orderDetail(oid);
+  } catch (e) { toast(e.message); }
+}
+async function printBill(oid) {
+  const o = await GET(`/api/orders/${oid}`);
+  let qr = "";
+  try {
+    const d = await POST(`/api/orders/${oid}/display`, {});
+    qr = `<div class="center"><img src="/api/qr?data=${encodeURIComponent(d.qr_payload)}" width="180">
+      <div class="small">Scan & pay ${inr(d.amount)} to ${esc(d.payee_name || "")} · ${esc(d.upi_id || "")}</div></div>`;
+  } catch { qr = `<div class="center small">UPI not set — pay at counter</div>`; }
+  $("#print-area").innerHTML = `<div class="bill">
+    <div class="center"><b style="font-size:1.2rem">${esc(S.restaurant.name)}</b>
+    <div class="small muted">${esc(S.restaurant.location || "")}</div>
+    <div class="small">${esc(o.code)} · Token ${o.token} · ${esc(o.created.replace("T", " "))}</div></div><hr>
+    ${o.items.map(i => `<div class="line"><span>${i.qty}× ${esc(i.name)}</span><span>${inr(i.price * i.qty)}</span></div>`).join("")}<hr>
+    <div class="line"><span>Subtotal</span><span>${inr(o.subtotal)}</span></div>
+    ${o.discount ? `<div class="line"><span>Discount</span><span>−${inr(o.discount)}</span></div>` : ""}
+    <div class="line"><span>GST (${o.gst_percent}%)</span><span>${inr(o.gst)}</span></div>
+    <div class="line"><b>Total</b><b>${inr(o.total)}</b></div>
+    <div class="line"><span>Paid</span><span>${inr(o.paid)}</span></div>
+    <div class="line"><b>Balance</b><b>${inr(o.balance)}</b></div>
+    ${qr}<p class="center small muted">Thank you! Visit again 🙏</p></div>`;
+  setTimeout(() => window.print(), 350);
+}
+
+/* ---- kitchen ---- */
+async function scrKitchen(el) {
+  const tickets = await GET("/api/kitchen");
+  el.innerHTML = `<div class="spread"><h1>👨‍🍳 Kitchen</h1>
+    <button class="btn ghost small" onclick="appShell('kitchen')">↻ Refresh</button></div>
+    ${tickets.length ? `<div class="grid c3">${tickets.map(t => `
+      <div class="card ticket ${t.status === "ready" ? "ready" : ""}">
+        <div class="spread"><b>Token ${t.token}</b>${statusBadge(t.status)}</div>
+        <div class="small muted">${esc(t.order_code)} · ${esc(t.type)}${t.table_name ? " · Table " + esc(t.table_name) : ""}
+          · ${esc(t.created.slice(11, 16))}</div>
+        <ul>${t.items.map(i => `<li><b>${i.qty}×</b> ${esc(i.name)}
+          ${i.note ? `<span class="muted">(${esc(i.note)})</span>` : ""}</li>`).join("")}</ul>
+        <div class="row">
+          ${t.status === "pending" ? `<button class="btn small" onclick="ticketStatus(${t.id},'preparing')">▶ Start</button>` : ""}
+          ${t.status === "preparing" ? `<button class="btn small ok" onclick="ticketStatus(${t.id},'ready')">✓ Ready</button>` : ""}
+          ${t.status === "ready" ? `<button class="btn small secondary" onclick="ticketStatus(${t.id},'done')">Served / Done</button>` : ""}
+        </div></div>`).join("")}</div>`
+    : `<div class="empty"><span class="big">👨‍🍳</span>No kitchen tickets. All caught up!</div>`}`;
+  pollTimer = setInterval(() => { if (currentScreen === "kitchen") scrKitchen(el).catch(() => {}); }, 15000);
+}
+async function ticketStatus(tid, status) {
+  try { await POST(`/api/kitchen/${tid}/status`, {status});
+    toast(status === "ready" ? "Ready — waiter notified ✓" : "Updated ✓"); appShell("kitchen");
+  } catch (e) { toast(e.message); }
+}
+
+/* ---- tables ---- */
+async function scrTables(el) {
+  const tables = await GET("/api/tables");
+  el.innerHTML = `<h1>🪑 Tables</h1><div class="grid c2">
+    ${tables.map(t => `<div class="card table-tile ${t.status}"
+      onclick="${t.order ? `orderDetail(${t.order.id})` : `appShell('neworder')`}">
+      <div class="tname">${esc(t.name)}</div>
+      <div class="small muted">${t.seats} seats</div>
+      ${statusBadge(t.status)}
+      ${t.order ? `<div class="small" style="margin-top:.4rem">${esc(t.order.code)} · ${esc(t.order.status)}</div>` : ""}
+    </div>`).join("")}</div>`;
+}
+
+/* ---- menu management ---- */
+async function scrMenu(el) {
+  const menu = await GET("/api/menu");
+  const canEdit = ["Admin", "Manager"].includes(S.staff.role);
+  const cats = [...new Set(menu.map(m => m.category))];
+  el.innerHTML = `<div class="spread"><h1>🍽️ Menu</h1>
+    ${canEdit ? `<button class="btn small" onclick="menuItemModal()">➕ Add item</button>` : ""}</div>
+    ${cats.map(cat => `<div class="card"><h2>${esc(cat)}</h2>
+      ${menu.filter(m => m.category === cat).map(m => `
+      <div class="menu-item"><div>
+        <span class="veg-dot ${m.veg ? "" : "nonveg"}"></span><b>${esc(m.name)}</b>
+        <div class="small muted">${m.price !== undefined ? inr(m.price) + " · " : ""}Stock ${m.stock}
+          ${m.available ? "" : ' · <span class="badge bad">Unavailable</span>'}</div></div>
+        ${canEdit ? `<div class="row">
+          <button class="btn ghost small" onclick='menuItemModal(${JSON.stringify(m)})'>Edit</button>
+          ${S.staff.role === "Admin" ? `<button class="btn ghost small" onclick="deleteMenuItem(${m.id})">Delete</button>` : ""}
+        </div>` : ""}
+      </div>`).join("")}</div>`).join("")}`;
+}
+function menuItemModal(m = null) {
+  modal(`<h2>${m ? "Edit" : "Add"} menu item</h2><div id="mi-err"></div>
+    <label>Name</label><input id="mi-name" value="${m ? esc(m.name) : ""}">
+    <label>Category</label><input id="mi-cat" value="${m ? esc(m.category) : ""}" placeholder="Biryani, Starters…">
+    <label>Price (₹)</label><input id="mi-price" type="number" step="0.01" value="${m ? m.price : ""}">
+    <label>Stock</label><input id="mi-stock" type="number" value="${m ? m.stock : 50}">
+    <div class="row">
+      <label style="flex:1">Type<select id="mi-veg">
+        <option value="1" ${m && m.veg ? "selected" : ""}>Veg</option>
+        <option value="0" ${m && !m.veg ? "selected" : ""}>Non-veg</option></select></label>
+      <label style="flex:1">Available<select id="mi-avail">
+        <option value="1" ${!m || m.available ? "selected" : ""}>Yes</option>
+        <option value="0" ${m && !m.available ? "selected" : ""}>No</option></select></label>
+    </div>
+    <div class="row"><button class="btn" onclick="saveMenuItem(${m ? m.id : "null"})">Save</button>
+    <button class="btn ghost" onclick="closeModal()">Cancel</button></div>`);
+}
+async function saveMenuItem(id) {
+  const body = {name: $("#mi-name").value, category: $("#mi-cat").value,
+    price: Number($("#mi-price").value), stock: Number($("#mi-stock").value),
+    veg: Number($("#mi-veg").value), available: Number($("#mi-avail").value)};
+  if (!body.name.trim() || !(body.price >= 0)) { $("#mi-err").innerHTML = errBox(new Error("Enter name and price")); return; }
+  try {
+    if (id) await PUT(`/api/menu/${id}`, body); else await POST("/api/menu", body);
+    closeModal(); toast("Menu saved ✓"); appShell("menu");
+  } catch (e) { $("#mi-err").innerHTML = errBox(e); }
+}
+async function deleteMenuItem(id) {
+  if (!confirm("Delete this menu item?")) return;
+  try { await DEL(`/api/menu/${id}`); toast("Deleted"); appShell("menu"); }
+  catch (e) { toast(e.message); }
+}
+
+/* ---- reservations (staff) ---- */
+async function scrReservations(el) {
+  const list = await GET("/api/reservations");
+  el.innerHTML = `<h1>📅 Table Bookings</h1>
+    <p class="muted">Customers book at <a href="/book/${S.code}" target="_blank">/book/${S.code}</a></p>
+    ${list.length ? list.map(r => `<div class="card">
+      <div class="spread"><b>${esc(r.name)}</b>${statusBadge(r.status)}</div>
+      <div class="small muted">${esc(r.code)} · ${esc(r.rdate)} ${esc(r.rtime)} · ${r.guests} guests
+        · Table ${esc(r.table_name || "-")} · ${esc(r.phone)}</div>
+      ${r.status === "booked" ? `<div class="row" style="margin-top:.6rem">
+        <button class="btn small ok" onclick="resStatus(${r.id},'seated')">Seated</button>
+        <button class="btn small ghost" onclick="resStatus(${r.id},'no-show')">No-show</button>
+        <button class="btn small danger" onclick="resStatus(${r.id},'cancelled')">Cancel</button></div>` : ""}
+    </div>`).join("")
+    : `<div class="empty"><span class="big">📅</span>No bookings yet</div>`}`;
+}
+async function resStatus(id, status) {
+  try { await POST(`/api/reservations/${id}/status`, {status}); toast("Updated ✓"); appShell("reservations"); }
+  catch (e) { toast(e.message); }
+}
+
+/* ---- staff ---- */
+async function scrStaff(el) {
+  const list = await GET("/api/staff");
+  const isAdmin = S.staff.role === "Admin";
+  el.innerHTML = `<div class="spread"><h1>👥 Staff</h1>
+    ${isAdmin ? `<button class="btn small" onclick="staffModal()">➕ Add staff</button>` : ""}</div>
+    ${list.map(s => `<div class="card"><div class="spread">
+      <div class="row"><div class="staff-tile" style="border:0;padding:0;cursor:default">
+        <div class="avatar" style="width:44px;height:44px;margin:0">${initials(s.name)}</div></div>
+        <div><b>${esc(s.name)}</b>${s.active ? "" : ' <span class="badge bad">inactive</span>'}
+        <div class="small muted">${esc(s.role)} · ${esc(s.shift)} shift</div></div></div>
+      ${isAdmin && s.active ? `<div class="row">
+        <button class="btn ghost small" onclick='staffModal(${JSON.stringify(s)})'>Edit / Reset PIN</button>
+        <button class="btn ghost small" onclick="removeStaff(${s.id})">Remove</button></div>` : ""}
+    </div></div>`).join("")}`;
+}
+function staffModal(s = null) {
+  modal(`<h2>${s ? "Edit staff" : "Add staff"}</h2><div id="st-err"></div>
+    <label>Name</label><input id="st-name" value="${s ? esc(s.name) : ""}">
+    <label>Role</label><select id="st-role">
+      ${["Admin","Manager","Cashier","Waiter","Kitchen"].map(r =>
+        `<option ${s && s.role === r ? "selected" : ""}>${r}</option>`).join("")}</select>
+    <label>Shift</label><select id="st-shift">
+      ${["Morning","Evening","Flexible"].map(r =>
+        `<option ${s && s.shift === r ? "selected" : ""}>${r}</option>`).join("")}</select>
+    <label>${s ? "New PIN (leave blank to keep)" : "Temporary PIN (4 digits)"}</label>
+    <input id="st-pin" inputmode="numeric" maxlength="4" placeholder="${s ? "••••" : "1234"}">
+    <div class="row"><button class="btn" onclick="saveStaff(${s ? s.id : "null"})">Save</button>
+    <button class="btn ghost" onclick="closeModal()">Cancel</button></div>`);
+}
+async function saveStaff(id) {
+  const pin = $("#st-pin").value.trim();
+  const body = {name: $("#st-name").value, role: $("#st-role").value,
+    shift: $("#st-shift").value, pin: id ? pin : (pin || "1234")};
+  if (!body.name.trim()) { $("#st-err").innerHTML = errBox(new Error("Enter name")); return; }
+  try {
+    if (id) await PUT(`/api/staff/${id}`, body); else await POST("/api/staff", body);
+    closeModal(); toast("Staff saved ✓"); appShell("staff");
+  } catch (e) { $("#st-err").innerHTML = errBox(e); }
+}
+async function removeStaff(id) {
+  if (!confirm("Remove this staff member? They will not be able to sign in.")) return;
+  try { await DEL(`/api/staff/${id}`); toast("Removed"); appShell("staff"); }
+  catch (e) { toast(e.message); }
+}
+
+/* ---- attendance ---- */
+async function scrAttendance(el) {
+  const list = await GET("/api/attendance");
+  el.innerHTML = `<h1>🕐 Attendance</h1>
+    <div class="card"><div class="row">
+      <button class="btn ok" onclick="attend('in')">▶ Check in</button>
+      <button class="btn secondary" onclick="attend('out')">⏹ Check out</button>
+    </div></div>
+    ${list.length ? `<div class="card"><table><tr><th>Name</th><th>Date</th><th>In</th><th>Out</th></tr>
+      ${list.map(a => `<tr><td>${esc(a.name)} <span class="small muted">${esc(a.role)}</span></td>
+        <td>${esc(a.adate)}</td><td>${a.checkin ? esc(a.checkin.slice(11, 16)) : "-"}</td>
+        <td>${a.checkout ? esc(a.checkout.slice(11, 16)) : "-"}</td></tr>`).join("")}
+      </table></div>`
+    : `<div class="empty"><span class="big">🕐</span>No attendance yet</div>`}`;
+}
+async function attend(action) {
+  try { await POST(`/api/attendance/${action}`, {});
+    toast(action === "in" ? "Checked in ✓" : "Checked out ✓"); appShell("attendance");
+  } catch (e) { toast(e.message); }
+}
+
+/* ---- reports ---- */
+async function scrReports(el) {
+  const day = new URLSearchParams(location.search).get("day") || new Date().toISOString().slice(0, 10);
+  const r = await GET(`/api/reports?day=${day}`);
+  el.innerHTML = `<h1>📊 Day-end Report</h1>
+    <div class="card"><label>Date</label>
+      <input type="date" value="${day}" onchange="history.replaceState({},'','?day='+this.value);appShell('reports')"></div>
+    <div class="grid c2">
+      <div class="card stat"><div class="muted small">💰 Collected</div><div class="num">${inr(r.collected)}</div></div>
+      <div class="card stat"><div class="muted small">🧾 Sales (paid orders)</div><div class="num">${inr(r.sales_total)}</div>
+        <div class="small muted">${r.paid_orders} of ${r.orders_count} orders paid</div></div>
+      <div class="card stat"><div class="muted small">🧮 GST collected</div><div class="num">${inr(r.gst_total)}</div></div>
+      <div class="card stat"><div class="muted small">📦 Orders by type</div>
+        ${r.by_type.map(t => `<div>${esc(t.type)}: <b>${t.n}</b></div>`).join("") || '<div class="muted">None</div>'}</div>
+    </div>
+    <div class="card"><h2>Payments by method</h2>
+      ${r.payments_by_method.length ? `<table><tr><th>Method</th><th>Count</th><th>Amount</th></tr>
+        ${r.payments_by_method.map(p => `<tr><td>${esc(p.method.toUpperCase())}</td><td>${p.n}</td><td>${inr(p.total)}</td></tr>`).join("")}
+        </table>` : `<div class="empty">No payments on this day</div>`}
+    </div>`;
+}
+
+/* ---- payment history (Admin + Cashier only) ---- */
+let payFilter = null; // {preset, from, to, method, q}
+function payPresetRange(preset) {
+  const d = new Date(), iso = x => x.toISOString().slice(0, 10);
+  const todayS = iso(d);
+  if (preset === "yesterday") { const y = new Date(d); y.setDate(y.getDate() - 1); return [iso(y), iso(y)]; }
+  if (preset === "week") { const w = new Date(d); w.setDate(w.getDate() - 6); return [iso(w), todayS]; }
+  if (preset === "month") { const w = new Date(d); w.setDate(w.getDate() - 29); return [iso(w), todayS]; }
+  return [todayS, todayS];
+}
+async function scrPayments(el) {
+  if (!payFilter) { const [f, t] = payPresetRange("month");
+    payFilter = {preset: "month", from: f, to: t, method: "", q: ""}; }
+  const f = payFilter;
+  const qs = new URLSearchParams({date_from: f.from, date_to: f.to,
+    ...(f.method ? {method: f.method} : {}), ...(f.q ? {q: f.q} : {})});
+  const d = await GET(`/api/payments?${qs}`);
+  const s = d.summary;
+  const presetBtn = (key, label) =>
+    `<button class="btn small ${f.preset === key ? "" : "secondary"}"
+       onclick="paySetPreset('${key}')">${label}</button>`;
+  el.innerHTML = `<h1>💳 Payment History</h1>
+    <div class="card">
+      <div class="row">${presetBtn("today", "Today")}${presetBtn("yesterday", "Yesterday")}
+        ${presetBtn("week", "Last 7 days")}${presetBtn("month", "Last 30 days")}${presetBtn("custom", "Custom dates")}</div>
+      ${f.preset === "custom" ? `<div class="row" style="margin-top:.7rem">
+        <div style="flex:1;min-width:140px"><label>From</label>
+          <input type="date" id="pay-from" value="${f.from}"></div>
+        <div style="flex:1;min-width:140px"><label>To</label>
+          <input type="date" id="pay-to" value="${f.to}"></div>
+        <button class="btn secondary" style="margin-top:1.2rem" onclick="payApplyCustom()">Apply</button>
+      </div>` : ""}
+      <div class="row" style="margin-top:.7rem">
+        <div style="flex:1;min-width:160px"><label>Search order / customer / phone / token</label>
+          <input id="pay-q" value="${esc(f.q)}" placeholder="e.g. ORD- or name"
+            onkeydown="if(event.key==='Enter')payApplySearch()"></div>
+        <div style="flex:1;min-width:140px"><label>Method</label>
+          <select id="pay-method" onchange="payApplySearch()">
+            <option value="" ${!f.method ? "selected" : ""}>All methods</option>
+            ${["cash", "upi", "card", "other"].map(m =>
+              `<option value="${m}" ${f.method === m ? "selected" : ""}>${m.toUpperCase()}</option>`).join("")}
+          </select></div>
+        <button class="btn secondary" style="margin-top:1.2rem" onclick="payApplySearch()">Search</button>
+        <button class="btn" style="margin-top:1.2rem" onclick="payExportCsv()">⬇ Export CSV</button>
+      </div>
+      <p class="small muted" style="margin:.6rem 0 0">Showing ${esc(d.from)} to ${esc(d.to)} ·
+        tap a payment to see the full order & bill. History is kept permanently (30+ days). Customer numbers are masked for privacy.</p>
+    </div>
+    <div class="grid c2">
+      <div class="card stat"><div class="muted small">💰 Total collected</div>
+        <div class="num">${inr(s.total)}</div><div class="small muted">${s.count} payment${s.count === 1 ? "" : "s"}</div></div>
+      <div class="card stat"><div class="muted small">💵 Cash</div><div class="num">${inr(s.cash)}</div></div>
+      <div class="card stat"><div class="muted small">📱 UPI</div><div class="num">${inr(s.upi)}</div></div>
+      <div class="card stat"><div class="muted small">💳 Card</div><div class="num">${inr(s.card)}</div>
+        ${s.other ? `<div class="small muted">Other: ${inr(s.other)}</div>` : ""}</div>
+    </div>
+    ${d.payments.length ? `<div class="card" style="overflow-x:auto"><table>
+      <tr><th>Date & time</th><th>Order</th><th>Customer</th><th>Amount</th><th>Method</th>
+          <th>Received by</th><th>Bill / Balance</th><th>Status</th></tr>
+      ${d.payments.map(p => `<tr style="cursor:pointer" onclick="orderDetail(${p.order_id})"
+          title="Tap to see full order & bill">
+        <td>${esc(p.created.slice(0, 10))}<br><span class="small muted">${esc(p.created.slice(11, 16))}</span></td>
+        <td><b>${esc(p.order_code)}</b><br><span class="small muted">Token ${p.token} ·
+          ${esc(p.type_label)}${p.table_name ? " · Table " + esc(p.table_name) : ""}</span></td>
+        <td>${esc(p.customer_name || "—")}${p.phone ? `<br><span class="small muted">${esc(p.phone)}</span>` : ""}</td>
+        <td><b>${inr(p.amount)}</b></td>
+        <td>${esc(p.method.toUpperCase())}</td>
+        <td>${esc(p.by_staff || "—")}</td>
+        <td>${inr(p.bill_total)}<br><span class="small muted">balance after: ${inr(p.balance_after)}</span></td>
+        <td><span class="badge ${p.status === "paid in full" ? "ok" : p.status === "partial" ? "warn" : "bad"}">${esc(p.status)}</span></td>
+      </tr>`).join("")}
+      </table>
+      ${d.truncated ? `<p class="small muted">Showing latest 500 payments — narrow the dates or export CSV for the full list.</p>` : ""}
+    </div>`
+    : `<div class="empty"><span class="big">💳</span>No payments in this period</div>`}`;
+}
+function paySetPreset(preset) {
+  if (preset !== "custom") { const [f, t] = payPresetRange(preset);
+    payFilter.from = f; payFilter.to = t; }
+  payFilter.preset = preset; appShell("payments");
+}
+function payApplyCustom() {
+  payFilter.from = $("#pay-from").value; payFilter.to = $("#pay-to").value;
+  appShell("payments");
+}
+function payApplySearch() {
+  payFilter.q = $("#pay-q").value.trim(); payFilter.method = $("#pay-method").value;
+  appShell("payments");
+}
+async function payExportCsv() {
+  const f = payFilter;
+  const qs = new URLSearchParams({date_from: f.from, date_to: f.to,
+    ...(f.method ? {method: f.method} : {}), ...(f.q ? {q: f.q} : {})});
+  try {
+    const r = await fetch(`/api/payments/export.csv?${qs}`,
+      {headers: {Authorization: "Bearer " + S.token}});
+    if (!r.ok) throw new Error("Export failed. Try again.");
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(await r.blob());
+    a.download = `payment-history-${f.from}-to-${f.to}.csv`;
+    a.click(); URL.revokeObjectURL(a.href);
+    toast("CSV downloaded ✓");
+  } catch (e) { toast(e.message); }
+}
+
+/* ---- settings ---- */
+async function scrSettings(el) {
+  const s = await GET("/api/settings");
+  const audit = await GET("/api/audit").catch(() => []);
+  el.innerHTML = `<h1>⚙️ Settings</h1>
+    <div class="card"><h2>Restaurant</h2><div id="set-err"></div>
+      <label>Name</label><input id="set-name" value="${esc(s.name)}">
+      <label>Location / address (shown to customers)</label>
+      <input id="set-location" value="${esc(s.location)}" placeholder="Street, area, city">
+      <label>Phone</label><input id="set-phone" value="${esc(s.phone)}">
+      <label>Your UPI ID (scan & pay money goes directly to YOUR bank account)</label>
+      <input id="set-upi" value="${esc(s.upi_id)}" placeholder="yourname@okhdfcbank">
+      ${s.upi_id ? `<p class="small muted">✓ Customers pay to <b>${esc(s.name)}</b> · ${esc(s.upi_id)}. The app never holds your money.</p>`
+                 : `<div class="error-box">⚠️ UPI not set — QR payment will not work until you add your UPI ID here.</div>`}
+      <label>GST %</label><input id="set-gst" type="number" step="0.01" value="${s.gst_percent}">
+      <div class="spread"><div><b>Online orders</b>
+        <div class="small muted">Turn OFF to stop accepting online orders</div></div>
+        <label class="switch"><input type="checkbox" id="set-online" ${s.online_on ? "checked" : ""}>
+        <span class="track"></span></label></div>
+      <button class="btn" style="margin-top:1rem" onclick="saveSettings()">Save settings</button>
+    </div>
+    <div class="card"><h2>Customer links</h2>
+      <p>Online order: <a href="/order/${S.code}" target="_blank">/order/${S.code}</a><br>
+      Book a table: <a href="/book/${S.code}" target="_blank">/book/${S.code}</a><br>
+      QR display (counter tablet): <a href="/display/${S.code}" target="_blank">/display/${S.code}</a></p>
+      <button class="btn secondary" onclick="changePinModal()">🔑 Change my PIN</button>
+    </div>
+    <div class="card"><h2>Recent activity</h2>
+      ${audit.length ? audit.slice(0, 30).map(a => `<div class="menu-item">
+        <span>${esc(a.action)}</span><span class="small muted">${esc(a.actor)} · ${esc(a.created.slice(5, 16).replace("T", " "))}</span>
+        </div>`).join("") : `<div class="empty">No activity yet</div>`}
+    </div>`;
+}
+async function saveSettings() {
+  try {
+    await PUT("/api/settings", {name: $("#set-name").value, location: $("#set-location").value,
+      phone: $("#set-phone").value, upi_id: $("#set-upi").value.trim(),
+      gst_percent: Number($("#set-gst").value), online_on: $("#set-online").checked ? 1 : 0});
+    S.restaurant.name = $("#set-name").value; S.restaurant.location = $("#set-location").value;
+    localStorage.setItem("sv_session", JSON.stringify(S));
+    toast("Settings saved ✓"); appShell("settings");
+  } catch (e) { $("#set-err").innerHTML = errBox(e); }
+}
+
+/* ================= public customer pages ================= */
+function publicShell(restaurant, inner) {
+  return `<div class="main" style="max-width:760px">
+    <div class="center" style="padding:1.2rem 0 .4rem">
+      <div class="logo-badge" style="margin:0 auto .6rem">SV</div>
+      <h1 style="color:var(--brand)">${esc(restaurant.name)}</h1>
+      ${restaurant.location ? `<p class="muted">📍 ${esc(restaurant.location)}</p>` : ""}
+      ${restaurant.phone ? `<p class="muted">📞 ${esc(restaurant.phone)}</p>` : ""}
+    </div>${inner}</div>`;
+}
+async function publicOrder(code) {
+  const el = $("#app"); loading(el);
+  try {
+    const d = await api(`/api/public/${code}`, {}, "");
+    cart = {}; menuCache = d.menu;
+    if (!d.restaurant.online_on) {
+      el.innerHTML = publicShell(d.restaurant, `
+        <div class="card center"><div class="empty"><span class="big">🌙</span>
+        <b>Online orders are currently closed.</b><br>
+        Please visit us or call ${esc(d.restaurant.phone || "the restaurant")}.</div>
+        <a class="btn secondary" href="/book/${code}">📅 Book a table instead</a></div>`);
+      return;
+    }
+    el.innerHTML = publicShell(d.restaurant, `
+      <div class="card"><h2>🛵 Order online</h2><div id="po-err"></div>
+        <label>Your name</label><input id="po-name" placeholder="Name">
+        <label>Phone</label><input id="po-phone" inputmode="tel" placeholder="10-digit mobile">
+        <label>Pickup or delivery?</label>
+        <select id="po-type" onchange="document.getElementById('po-addr-wrap').style.display=this.value==='delivery'?'block':'none'">
+          <option value="pickup">Pickup</option><option value="delivery">Delivery</option></select>
+        <div id="po-addr-wrap" style="display:none"><label>Delivery address</label>
+          <textarea id="po-address" rows="2"></textarea></div>
+        <p class="small muted">Pay at counter / on delivery. Cash or UPI scan.</p>
+      </div>
+      <div class="card"><h2>Menu</h2>${menuPickerHTML()}</div>
+      <div class="card spread" style="position:sticky;bottom:14px">
+        <b id="cart-total">Cart is empty</b>
+        <button class="btn" id="po-submit" onclick="submitPublicOrder('${code}')">Place order ➜</button>
+      </div>
+      <p class="center"><a href="/book/${code}">📅 Book a table</a></p>`);
+  } catch (e) {
+    el.innerHTML = `<div class="auth-wrap"><div class="auth-card">
+      <div class="logo-badge" style="margin:0 auto .8rem">SV</div>${errBox(e)}
+      <a class="btn secondary" href="/">Go to app</a></div></div>`;
+  }
+}
+async function submitPublicOrder(code) {
+  const items = cartItems();
+  if (!items.length) return toast("Add at least one item");
+  const btn = $("#po-submit"); btn.disabled = true; btn.innerHTML = '<span class="spinner"></span> Placing…';
+  try {
+    const d = await api(`/api/public/${code}/order`, {method: "POST", body: {
+      customer_name: $("#po-name").value, phone: $("#po-phone").value,
+      type: $("#po-type").value, address: $("#po-address").value, items}}, "");
+    $("#app").innerHTML = `<div class="auth-wrap"><div class="auth-card">
+      <div style="font-size:3rem">🎉</div><h1>Order placed!</h1>
+      <p>Your token number</p><div class="display-amount">#${d.token}</div>
+      <p class="muted">${esc(d.code)} · Total ${inr(d.total)}<br>${esc(d.message)}</p>
+      <a class="btn" href="/order/${code}">Order more</a></div></div>`;
+  } catch (e) {
+    $("#po-err").innerHTML = errBox(e);
+    btn.disabled = false; btn.textContent = "Place order ➜";
+    window.scrollTo({top: 0, behavior: "smooth"});
+  }
+}
+async function publicBook(code) {
+  const el = $("#app"); loading(el);
+  try {
+    const d = await api(`/api/public/${code}`, {}, "");
+    const todayStr = new Date().toISOString().slice(0, 10);
+    el.innerHTML = publicShell(d.restaurant, `
+      <div class="card"><h2>📅 Book a table</h2><div id="pb-err"></div><div id="pb-ok"></div>
+        <label>Your name</label><input id="pb-name">
+        <label>Phone</label><input id="pb-phone" inputmode="tel">
+        <div class="row">
+          <div style="flex:1"><label>Date</label><input id="pb-date" type="date" min="${todayStr}" value="${todayStr}"></div>
+          <div style="flex:1"><label>Time</label><input id="pb-time" type="time" value="19:30"></div>
+          <div style="flex:1"><label>Guests</label><input id="pb-guests" type="number" min="1" value="2"></div>
+        </div>
+        <label>Table (optional)</label>
+        <select id="pb-table"><option value="">Any available table</option>
+          ${d.tables.map(t => `<option value="${t.id}">${esc(t.name)} (${t.seats} seats)</option>`).join("")}
+        </select>
+        <button class="btn block" onclick="submitBooking('${code}')">Book table</button>
+      </div>
+      <div class="card"><h2>Find / cancel my booking</h2>
+        <label>Booking code</label><input id="pb-code" placeholder="RSV-XXXXXX" autocapitalize="characters">
+        <label>Your phone number (for your privacy, both must match)</label>
+        <input id="pb-lookup-phone" inputmode="tel" placeholder="10-digit mobile">
+        <div class="row"><button class="btn secondary" onclick="lookupBooking('${code}')">Find booking</button></div>
+        <div id="pb-lookup" style="margin-top:.8rem"></div>
+      </div>
+      <p class="center"><a href="/order/${code}">🛵 Order online</a></p>`);
+  } catch (e) {
+    el.innerHTML = `<div class="auth-wrap"><div class="auth-card">
+      <div class="logo-badge" style="margin:0 auto .8rem">SV</div>${errBox(e)}</div></div>`;
+  }
+}
+async function submitBooking(code) {
+  try {
+    const d = await api(`/api/public/${code}/reserve`, {method: "POST", body: {
+      name: $("#pb-name").value, phone: $("#pb-phone").value, rdate: $("#pb-date").value,
+      rtime: $("#pb-time").value, guests: Number($("#pb-guests").value),
+      table_id: $("#pb-table").value ? Number($("#pb-table").value) : null}}, "");
+    $("#pb-ok").innerHTML = `<div class="ok-box">🎉 Booked! Table ${esc(d.table)} on ${esc(d.rdate)}
+      at ${esc(d.rtime)} for ${d.guests} guests.<br>Your booking code: <b>${esc(d.code)}</b> — save it.</div>`;
+    $("#pb-err").innerHTML = "";
+  } catch (e) { $("#pb-err").innerHTML = errBox(e); }
+}
+async function lookupBooking(code) {
+  const rcode = $("#pb-code").value.trim().toUpperCase();
+  const box = $("#pb-lookup");
+  if (!rcode) return toast("Enter booking code");
+  try {
+    const ph = $("#pb-lookup-phone").value.trim();
+    const r = await api(`/api/public/${code}/reservation/${rcode}?phone=${encodeURIComponent(ph)}`, {}, "");
+    box.innerHTML = `<div class="card"><div class="spread"><b>${esc(r.name)}</b>${statusBadge(r.status)}</div>
+      <div class="small muted">${esc(r.code)} · ${esc(r.rdate)} ${esc(r.rtime)} · ${r.guests} guests
+      · Table ${esc(r.table_name || "-")}</div>
+      ${r.status === "booked" ? `<button class="btn danger small" style="margin-top:.7rem"
+        onclick="cancelBooking('${code}','${esc(r.code)}')">Cancel booking</button>` : ""}</div>`;
+  } catch (e) { box.innerHTML = errBox(e); }
+}
+async function cancelBooking(code, rcode) {
+  if (!confirm("Cancel this booking?")) return;
+  try {
+    await api(`/api/public/${code}/reservation/${rcode}/cancel`,
+      {method: "POST", body: {phone: $("#pb-lookup-phone").value.trim()}}, "");
+    toast("Booking cancelled"); lookupBooking(code);
+  } catch (e) { toast(e.message); }
+}
+
+/* ================= customer QR display ================= */
+async function displayScreen(code) {
+  const el = $("#app");
+  async function draw() {
+    try {
+      const d = await api(`/api/display/${code}`, {}, "");
+      el.innerHTML = `<div class="display-wrap">
+        <div class="logo-badge" style="margin-bottom:.8rem">SV</div>
+        <h1 style="color:var(--brand)">${esc(d.restaurant)}</h1>
+        ${d.amount
+          ? `<p class="muted">Scan with any UPI app to pay</p>
+             <div class="display-amount">${inr(d.amount)}</div>
+             <img class="display-qr" src="/api/qr?data=${encodeURIComponent(d.qr_payload)}" alt="UPI QR">
+             <p class="muted">Paying to <b>${esc(d.payee_name || d.restaurant)}</b> · ${esc(d.upi_id || "")}<br>
+             Amount is prefilled — just confirm in your app ✓</p>`
+          : `<div class="empty"><span class="big">🙏</span><b>Welcome!</b><br>
+             Your payment QR will appear here at billing.</div>`}
+      </div>`;
+    } catch (e) {
+      el.innerHTML = `<div class="display-wrap">${errBox(e)}</div>`;
+    }
+  }
+  await draw();
+  pollTimer = setInterval(draw, 3000);
+}
+
+/* ================= owner panel ================= */
+function ownerScreen() {
+  if (!OWNER || !OWNER.token) {
+    $("#app").innerHTML = `<div class="auth-wrap"><div class="auth-card">
+      <div class="logo-badge" style="margin:0 auto .8rem">SV</div>
+      <h1>Owner Sign In</h1><p class="muted">Manage all your restaurants</p>
+      <div id="ow-err"></div>
+      <label style="text-align:left;display:block">Username</label><input id="ow-user" value="owner">
+      <label style="text-align:left;display:block">Password</label><input id="ow-pass" type="password">
+      <button class="btn block" onclick="ownerLogin()">Sign in</button>
+      <p class="small" style="margin-top:1rem"><a href="#" onclick="ownerRecoverModal();return false">Forgot password? Use recovery code</a></p>
+    <p class="small"><a href="/">← Restaurant app</a></p>
+    </div></div>`;
+    return;
+  }
+  ownerPanel();
+}
+async function ownerLogin() {
+  try {
+    const d = await api("/api/owner/login", {method: "POST",
+      body: {username: $("#ow-user").value, password: $("#ow-pass").value}}, "");
+    OWNER = {token: d.token}; localStorage.setItem("sv_owner", JSON.stringify(OWNER));
+    ownerPanel();
+    if (d.must_change) setTimeout(ownerPasswordModal, 400);
+  } catch (e) { $("#ow-err").innerHTML = errBox(e); }
+}
+function ownerPasswordModal() {
+  modal(`<h2>Set your owner password</h2>
+    <p class="muted">You are using the temporary password. Please change it now.</p>
+    <div id="op-err"></div>
+    <label>Current password</label><input id="op-cur" type="password">
+    <label>New password (min 6 characters)</label><input id="op-new" type="password">
+    <div class="row"><button class="btn" onclick="doOwnerPassword()">Save</button>
+    <button class="btn ghost" onclick="closeModal()">Later</button></div>`);
+}
+async function doOwnerPassword() {
+  try {
+    await api("/api/owner/password", {method: "POST",
+      body: {current: $("#op-cur").value, new: $("#op-new").value}}, OWNER.token);
+    closeModal(); toast("Owner password changed ✓");
+  } catch (e) { $("#op-err").innerHTML = errBox(e); }
+}
+async function ownerPanel() {
+  const el = $("#app"); loading(el);
+  try {
+    const list = await api("/api/owner/restaurants", {}, OWNER.token);
+    el.innerHTML = `<div class="main" style="max-width:900px">
+      <div class="spread"><h1>👑 Owner Panel</h1><div class="row">
+        <button class="btn secondary small" onclick="ownerPasswordModal()">🔑 Password</button>
+        <button class="btn secondary small" onclick="ownerRecoveryCode()">🆘 Recovery code</button>
+        <button class="btn ghost small" onclick="ownerLogout()">Sign out</button></div></div>
+      <button class="btn" onclick="restaurantModal()" style="margin-bottom:1rem">➕ Create restaurant</button>
+      ${list.length ? list.map(r => `<div class="card">
+        <div class="spread"><b>${esc(r.name)}</b>
+          <span>${r.active ? '<span class="badge ok">active</span>' : '<span class="badge bad">inactive</span>'}
+          ${r.online_on ? '<span class="badge ok">online ON</span>' : '<span class="badge grey">online OFF</span>'}</span></div>
+        <div class="small muted">Code <b>${esc(r.code)}</b> · ${esc(r.location || "No location set")}
+          · ${r.staff_count} staff · ${r.today_orders} orders today</div>
+        <div class="small" style="margin:.4rem 0">
+          <a href="/order/${r.code}" target="_blank">Order page</a> ·
+          <a href="/book/${r.code}" target="_blank">Booking page</a> ·
+          <a href="/display/${r.code}" target="_blank">QR display</a></div>
+        <button class="btn secondary small" onclick='restaurantModal(${JSON.stringify(r)})'>Edit / passcode / activate</button>
+        <button class="btn ghost small" onclick="ownerStaffPins(${r.id},'${esc(r.name)}')">🔑 Staff PINs (forgot PIN?)</button>
+      </div>`).join("")
+      : `<div class="empty"><span class="big">🏪</span>No restaurants yet</div>`}
+      <p><a href="/">← Restaurant app</a></p></div>`;
+  } catch (e) {
+    OWNER = null; localStorage.removeItem("sv_owner"); ownerScreen();
+    toast(e.message);
+  }
+}
+async function ownerRecoveryCode() {
+  if (!confirm("Generate a new one-time recovery code? Any old code stops working.")) return;
+  try {
+    const d = await api("/api/owner/recovery-code", {method: "POST", body: {}}, OWNER.token);
+    modal(`<h2>🆘 Your recovery code</h2>
+      <div class="display-amount" style="font-size:1.6rem">${esc(d.recovery_code)}</div>
+      <p class="muted">${esc(d.note)} If you forget your owner password, use
+      “Forgot password? Use recovery code” on the owner sign-in screen.</p>
+      <button class="btn" onclick="closeModal()">I wrote it down ✓</button>`);
+  } catch (e) { toast(e.message); }
+}
+function ownerRecoverModal() {
+  modal(`<h2>🆘 Recover owner password</h2><div id="or-err"></div>
+    <label>Username</label><input id="or-user" value="owner">
+    <label>Recovery code</label><input id="or-code" placeholder="XXXX-XXXX-XXXX-XXXX" autocapitalize="characters">
+    <label>New password (min 6 characters)</label><input id="or-new" type="password">
+    <div class="row"><button class="btn" onclick="doOwnerRecover()">Reset password</button>
+    <button class="btn ghost" onclick="closeModal()">Cancel</button></div>
+    <p class="small muted">No recovery code? On the server/PC run <b>reset_owner.py</b> (see README).</p>`);
+}
+async function doOwnerRecover() {
+  try {
+    const d = await api("/api/owner/recover", {method: "POST", body: {
+      username: $("#or-user").value, recovery_code: $("#or-code").value,
+      new_password: $("#or-new").value}}, "");
+    closeModal(); toast(d.note);
+  } catch (e) { $("#or-err").innerHTML = errBox(e); }
+}
+async function ownerStaffPins(rid, rname) {
+  try {
+    const list = await api(`/api/owner/restaurants/${rid}/staff`, {}, OWNER.token);
+    modal(`<h2>🔑 Staff PINs — ${esc(rname)}</h2>
+      <p class="muted small">Reset gives a temporary PIN; they must change it on next login.
+      Use this if the Admin or any staff forgot their PIN.</p>
+      ${list.filter(x => x.active).map(x => `<div class="menu-item">
+        <span><b>${esc(x.name)}</b> <span class="small muted">${esc(x.role)} · ${esc(x.shift)}</span></span>
+        <button class="btn secondary small" onclick="ownerResetPin(${rid},${x.id},'${esc(x.name)}')">Reset PIN</button>
+      </div>`).join("")}
+      <button class="btn ghost" style="margin-top:.8rem" onclick="closeModal()">Close</button>`);
+  } catch (e) { toast(e.message); }
+}
+async function ownerResetPin(rid, sid, name) {
+  if (!confirm(`Reset PIN for ${name}? Their old PIN will stop working.`)) return;
+  try {
+    const d = await api(`/api/owner/restaurants/${rid}/staff/${sid}/reset-pin`,
+      {method: "POST", body: {}}, OWNER.token);
+    modal(`<div class="center"><h2>Temporary PIN for ${esc(d.staff)}</h2>
+      <div class="display-amount">${esc(d.temporary_pin)}</div>
+      <p class="muted">${esc(d.note)}</p>
+      <button class="btn" onclick="closeModal()">Done</button></div>`);
+  } catch (e) { toast(e.message); }
+}
+function ownerLogout() {
+  OWNER = null; localStorage.removeItem("sv_owner"); ownerScreen();
+}
+function restaurantModal(r = null) {
+  modal(`<h2>${r ? "Edit restaurant" : "Create restaurant"}</h2><div id="rm-err"></div>
+    ${r ? "" : `<label>Restaurant code (customers/staff use this)</label>
+      <input id="rm-code" placeholder="e.g. SPICE2" autocapitalize="characters">`}
+    <label>Name</label><input id="rm-name" value="${r ? esc(r.name) : ""}">
+    <label>Location / address</label><input id="rm-location" value="${r ? esc(r.location) : ""}">
+    <label>Phone</label><input id="rm-phone" value="${r ? esc(r.phone) : ""}">
+    <label>UPI ID</label><input id="rm-upi" value="${r ? esc(r.upi_id || "") : ""}" placeholder="name@okbank">
+    ${r ? `<label>GST %</label><input id="rm-gst" type="number" step="0.01" value="${r.gst_percent}">
+      <div class="row">
+        <label style="flex:1">Online orders<select id="rm-online">
+          <option value="1" ${r.online_on ? "selected" : ""}>ON</option>
+          <option value="0" ${!r.online_on ? "selected" : ""}>OFF</option></select></label>
+        <label style="flex:1">Status<select id="rm-active">
+          <option value="1" ${r.active ? "selected" : ""}>Active</option>
+          <option value="0" ${!r.active ? "selected" : ""}>Inactive</option></select></label>
+      </div>` : ""}
+    <label>${r ? "New passcode (leave blank to keep)" : "Restaurant passcode"}</label>
+    <input id="rm-pass" type="text" placeholder="Staff enter this to open the restaurant">
+    <div class="row"><button class="btn" onclick="saveRestaurant(${r ? r.id : "null"})">Save</button>
+    <button class="btn ghost" onclick="closeModal()">Cancel</button></div>
+    ${r ? "" : '<p class="small muted">New restaurant gets the standard menu, 12 tables, and an Admin staff (temporary PIN 1111).</p>'}`);
+}
+async function saveRestaurant(id) {
+  try {
+    if (id) {
+      await api(`/api/owner/restaurants/${id}`, {method: "PUT", body: {
+        name: $("#rm-name").value, location: $("#rm-location").value, phone: $("#rm-phone").value,
+        upi_id: $("#rm-upi").value.trim(), gst_percent: Number($("#rm-gst").value),
+        online_on: Number($("#rm-online").value), active: Number($("#rm-active").value),
+        passcode: $("#rm-pass").value}}, OWNER.token);
+      toast("Restaurant saved ✓");
+    } else {
+      const d = await api("/api/owner/restaurants", {method: "POST", body: {
+        code: $("#rm-code").value, name: $("#rm-name").value, passcode: $("#rm-pass").value,
+        location: $("#rm-location").value, phone: $("#rm-phone").value,
+        upi_id: $("#rm-upi").value.trim()}}, OWNER.token);
+      toast(`Created ${d.code} ✓ ${d.note}`);
+    }
+    closeModal(); ownerPanel();
+  } catch (e) { $("#rm-err").innerHTML = errBox(e); }
+}
+
+route();
