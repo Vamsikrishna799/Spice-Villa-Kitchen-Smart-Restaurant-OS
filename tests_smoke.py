@@ -390,6 +390,23 @@ s, d = call("GET", "/api/dashboard", token=tampered)
 check("tampered session token rejected", s == 401)
 s, d = call("GET", "/api/dashboard", token=sig_tok)
 check("signed token still valid after refresh check", s == 200)
+# IST times: health reports IST, attendance stored UTC shown IST by frontend
+s, d = call("GET", "/api/health")
+check("health includes IST time", s == 200 and "+05:30" in d.get("time_ist", ""), str(d))
+s, d = call("POST", "/api/attendance/in", {}, token=admin)
+s2, att = call("GET", "/api/attendance", token=admin)
+check("attendance check-in recorded", s2 == 200 and any(a.get("checkin") for a in att), str(att)[:200])
+# discount savings data for bill/display
+s, od = call("POST", "/api/orders", {"type": "takeaway",
+    "items": [{"menu_item_id": paneer["id"], "qty": 1}]}, token=admin)
+call("POST", f"/api/orders/{od['id']}/discount", {"discount_percent": 10}, token=admin)
+s, d = call("POST", f"/api/orders/{od['id']}/display", {}, token=admin)
+check("display response shows savings", s == 200 and d.get("discount") == 32.0
+      and d.get("subtotal") == 320 and abs(d.get("total", 0) - 302.4) < 0.01, str(d))
+s, d = call("GET", "/api/display/SPICE")
+check("customer display carries savings breakdown", d.get("discount") == 32.0
+      and d.get("discount_percent") == 10, str(d))
+call("POST", f"/api/orders/{od['id']}/pay", {"amount": d["amount"], "method": "cash"}, token=admin)
 # cross-restaurant: payment history of TEST2 still separate (admin2 from earlier, may be deactivated restaurant)
 # rate limit: hammer a fake restaurant code (does not affect real logins)
 codes = []

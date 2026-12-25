@@ -223,6 +223,22 @@ function clockText() {
   const p = istParts();
   return `${p.weekday}, ${p.day} ${p.month} ${p.year} · ${p.hour}:${p.minute}:${p.second} ${String(p.dayPeriod || "").toUpperCase()} IST`;
 }
+/* Stored timestamps are UTC; always display Asia/Kolkata. */
+function fmtIST(iso, withDate = false) {
+  if (!iso) return "";
+  const d = new Date(String(iso).replace(" ", "T") + (String(iso).endsWith("Z") ? "" : "Z"));
+  if (isNaN(d)) return String(iso).replace("T", " ").slice(0, 16);
+  return new Intl.DateTimeFormat("en-IN", {timeZone: "Asia/Kolkata",
+    ...(withDate ? {day: "numeric", month: "short", year: "numeric"} : {}),
+    hour: "numeric", minute: "2-digit", hour12: true}).format(d);
+}
+function fmtISTDate(iso) {
+  if (!iso) return "";
+  const d = new Date(String(iso).replace(" ", "T") + (String(iso).endsWith("Z") ? "" : "Z"));
+  if (isNaN(d)) return String(iso).slice(0, 10);
+  return new Intl.DateTimeFormat("en-IN", {timeZone: "Asia/Kolkata",
+    day: "numeric", month: "short", year: "numeric"}).format(d);
+}
 function tickClock() {
   document.querySelectorAll(".live-clock").forEach(el => el.textContent = clockText());
   const g = document.getElementById("dash-greeting");
@@ -464,7 +480,7 @@ async function showNotifications() {
     const list = await GET("/api/notifications");
     $("#notif-list").innerHTML = list.length
       ? list.map(n => `<div class="menu-item"><span>${esc(n.message)}</span>
-          <span class="small muted">${esc(n.created.slice(11, 16))}</span></div>`).join("")
+          <span class="small muted">${esc(fmtIST(n.created))}</span></div>`).join("")
       : `<div class="empty"><span class="big">${icon("flame")}</span>No notifications yet</div>`;
   } catch (e) { $("#notif-list").innerHTML = errBox(e); }
 }
@@ -528,7 +544,7 @@ async function scrOrders(el) {
         <div class="spread"><span class="order-code">${esc(o.code)}</span>${statusBadge(o.status)}</div>
         <div class="small muted">Token ${o.token} · ${esc(o.type)}${o.table_name ? " · Table " + esc(o.table_name) : ""}
           ${o.customer_name ? " · " + esc(o.customer_name) : ""}${o.waiter_name ? " · " + esc(o.waiter_name) : ""}
-          · ${esc(o.created.slice(11, 16))}</div>
+          · ${esc(fmtIST(o.created))}</div>
         <div class="small">${o.items.map(i => `${i.qty}× ${esc(i.name)}`).join(", ")}</div>
         ${o.status === "pending_confirmation" ? `<div class="small" style="color:var(--warn);margin-top:.35rem">
           Online order — call/WhatsApp customer to confirm before kitchen starts. Tap to open.</div>` : ""}
@@ -691,9 +707,11 @@ async function orderDetail(oid) {
         ${i.price !== undefined ? `<span>${inr(i.price * i.qty)}</span>` : ""}</div>`).join("")}
       ${o.total !== undefined ? `
         <div class="menu-item"><span class="muted">Subtotal</span><span>${inr(o.subtotal)}</span></div>
-        ${o.discount ? `<div class="menu-item"><span class="muted">Discount (${o.discount_percent}%)</span><span>−${inr(o.discount)}</span></div>` : ""}
         <div class="menu-item"><span class="muted">GST (${o.gst_percent}%)</span><span>${inr(o.gst)}</span></div>
-        <div class="menu-item"><b>Total</b><b>${inr(o.total)}</b></div>
+        ${o.discount ? `<div class="menu-item" style="background:rgba(46,160,67,.14);border-radius:8px;padding:.45rem .6rem">
+          <b style="color:var(--ok)">🎉 You saved ${inr(o.discount)} (${o.discount_percent}% discount)</b>
+          <b style="color:var(--ok)">−${inr(o.discount)}</b></div>` : ""}
+        <div class="menu-item"><b>Total payable</b><b>${inr(o.total)}</b></div>
         <div class="menu-item"><span class="muted">Paid</span><span>${inr(o.paid)}</span></div>
         <div class="menu-item"><b>Balance due</b><b style="color:${o.balance > 0 ? "var(--bad)" : "var(--ok)"}">${inr(o.balance)}</b></div>` : ""}
     </div>
@@ -721,7 +739,7 @@ async function orderDetail(oid) {
     ${o.payments && o.payments.length ? `<div class="card"><h2>Payments received</h2>
       ${o.payments.map(p => `<div class="menu-item"><span><b>${inr(p.amount)}</b>
         · ${esc(p.method.toUpperCase())} · by ${esc(p.by_staff || "—")}</span>
-        <span class="small muted">${esc(p.created.replace("T", " "))}</span></div>`).join("")}
+        <span class="small muted">${esc(fmtIST(p.created, true))}</span></div>`).join("")}
     </div>` : ""}
     <div class="row">
       ${o.status !== "paid" && o.status !== "cancelled" && o.status !== "pending_confirmation"
@@ -835,6 +853,8 @@ async function showQrModal(oid) {
     const d = await POST(`/api/orders/${oid}/display`, {});
     modal(`<div class="center"><h2>Scan & Pay</h2>
       <div class="display-amount">${inr(d.amount)}</div>
+      ${d.discount ? `<p style="color:var(--ok);font-weight:700;font-size:1.15rem">🎉 You saved ${inr(d.discount)} (${d.discount_percent}% discount)</p>
+      <p class="small muted">Subtotal ${inr(d.subtotal)} · GST ${inr(d.gst)} · Total payable ${inr(d.total)}</p>` : ""}
       <img class="display-qr" src="/api/qr?data=${encodeURIComponent(d.qr_payload)}" alt="UPI QR">
       <p class="muted">Paying to <b>${esc(d.payee_name || S.restaurant.name)}</b> · ${esc(d.upi_id || "")}<br>Amount is prefilled in customer's UPI app</p>
       <button class="btn" onclick="closeModal()">Done</button></div>`);
@@ -859,12 +879,13 @@ async function printBill(oid) {
   $("#print-area").innerHTML = `<div class="bill">
     <div class="center"><b style="font-size:1.2rem">${esc(S.restaurant.name)}</b>
     <div class="small muted">${esc(S.restaurant.location || "")}</div>
-    <div class="small">${esc(o.code)} · Token ${o.token} · ${esc(o.created.replace("T", " "))}</div></div><hr>
+    <div class="small">${esc(o.code)} · Token ${o.token} · ${esc(fmtIST(o.created, true))}</div></div><hr>
     ${o.items.map(i => `<div class="line"><span>${i.qty}× ${esc(i.name)}</span><span>${inr(i.price * i.qty)}</span></div>`).join("")}<hr>
     <div class="line"><span>Subtotal</span><span>${inr(o.subtotal)}</span></div>
-    ${o.discount ? `<div class="line"><span>Discount</span><span>−${inr(o.discount)}</span></div>` : ""}
     <div class="line"><span>GST (${o.gst_percent}%)</span><span>${inr(o.gst)}</span></div>
-    <div class="line"><b>Total</b><b>${inr(o.total)}</b></div>
+    ${o.discount ? `<div class="line" style="border:2px dashed #2ea043;border-radius:8px;padding:.45rem .6rem;margin:.4rem 0">
+      <b>🎉 You saved ${inr(o.discount)} (${o.discount_percent}% discount)</b><b>−${inr(o.discount)}</b></div>` : ""}
+    <div class="line"><b>Total payable</b><b>${inr(o.total)}</b></div>
     <div class="line"><span>Paid</span><span>${inr(o.paid)}</span></div>
     <div class="line"><b>Balance</b><b>${inr(o.balance)}</b></div>
     ${qr}<p class="center small muted">Thank you! Visit again </p></div>`;
@@ -880,7 +901,7 @@ async function scrKitchen(el) {
       <div class="card ticket ${t.status}">
         <div class="spread"><span class="token">Token ${t.token}</span>${statusBadge(t.status)}</div>
         <div class="small muted">${esc(t.order_code)} · ${esc(t.type)}${t.table_name ? " · Table " + esc(t.table_name) : ""}
-          · ${esc(t.created.slice(11, 16))}</div>
+          · ${esc(fmtIST(t.created))}</div>
         <ul>${t.items.map(i => `<li><span class="q">${i.qty}×</span><span>${esc(i.name)}
           ${i.note ? ` <span class="muted">(${esc(i.note)})</span>` : ""}</span></li>`).join("")}</ul>
         <div class="row">
@@ -1046,8 +1067,8 @@ async function scrAttendance(el) {
     </div></div>
     ${list.length ? `<div class="card"><table><tr><th>Name</th><th>Date</th><th>In</th><th>Out</th></tr>
       ${list.map(a => `<tr><td>${esc(a.name)} <span class="small muted">${esc(a.role)}</span></td>
-        <td>${esc(a.adate)}</td><td>${a.checkin ? esc(a.checkin.slice(11, 16)) : "-"}</td>
-        <td>${a.checkout ? esc(a.checkout.slice(11, 16)) : "-"}</td></tr>`).join("")}
+        <td>${esc(a.adate)}</td><td>${a.checkin ? esc(fmtIST(a.checkin)) : "-"}</td>
+        <td>${a.checkout ? esc(fmtIST(a.checkout)) : "-"}</td></tr>`).join("")}
       </table></div>`
     : `<div class="empty"><span class="big">${icon("clock")}</span>No attendance yet</div>`}`;
 }
@@ -1140,7 +1161,7 @@ async function scrPayments(el) {
           <th>Received by</th><th>Bill / Balance</th><th>Status</th></tr>
       ${d.payments.map(p => `<tr style="cursor:pointer" onclick="orderDetail(${p.order_id})"
           title="Tap to see full order & bill">
-        <td>${esc(p.created.slice(0, 10))}<br><span class="small muted">${esc(p.created.slice(11, 16))}</span></td>
+        <td>${esc(fmtISTDate(p.created))}<br><span class="small muted">${esc(fmtIST(p.created))}</span></td>
         <td><b>${esc(p.order_code)}</b><br><span class="small muted">Token ${p.token} ·
           ${esc(p.type_label)}${p.table_name ? " · Table " + esc(p.table_name) : ""}</span></td>
         <td>${esc(p.customer_name || "—")}${p.phone ? `<br><span class="small muted">${esc(p.phone)}</span>` : ""}</td>
@@ -1222,7 +1243,7 @@ async function scrSettings(el) {
     </div>
     <div class="card"><h2>Recent activity</h2>
       ${audit.length ? audit.slice(0, 30).map(a => `<div class="menu-item">
-        <span>${esc(a.action)}</span><span class="small muted">${esc(a.actor)} · ${esc(a.created.slice(5, 16).replace("T", " "))}</span>
+        <span>${esc(a.action)}</span><span class="small muted">${esc(a.actor)} · ${esc(fmtIST(a.created, true))}</span>
         </div>`).join("") : `<div class="empty">No activity yet</div>`}
     </div>`;
 }
@@ -1421,6 +1442,8 @@ async function displayScreen(code) {
         ${d.amount
           ? `<p class="muted">Scan with any UPI app to pay</p>
              <div class="display-amount">${inr(d.amount)}</div>
+             ${d.discount ? `<p style="color:var(--ok);font-weight:800;font-size:1.5rem;margin:.4rem 0">🎉 You saved ${inr(d.discount)} (${d.discount_percent}% discount)</p>
+             <p class="muted">Subtotal ${inr(d.subtotal)} · GST ${inr(d.gst)} · Total payable ${inr(d.total)}</p>` : ""}
              <img class="display-qr" src="/api/qr?data=${encodeURIComponent(d.qr_payload)}" alt="UPI QR">
              <p class="muted">Paying to <b>${esc(d.payee_name || d.restaurant)}</b> · ${esc(d.upi_id || "")}<br>
              Amount is prefilled — just confirm in your app ✓</p>`

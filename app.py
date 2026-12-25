@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Spice Villa's Kitchen — Smart Restaurant OS. FastAPI + SQLite + PWA frontend."""
 import base64, csv, hashlib, hmac, io, json, os, re, secrets, sqlite3, threading, time
-from datetime import datetime, date, timedelta
+from datetime import datetime, date, timedelta, timezone
 from pathlib import Path
 
 import qrcode
@@ -109,8 +109,18 @@ def db():
     c.execute("PRAGMA synchronous=NORMAL")
     return c
 
-def now(): return datetime.now().isoformat(timespec="seconds")
-def today(): return date.today().isoformat()
+IST = timezone(timedelta(hours=5, minutes=30), "Asia/Kolkata")
+def now():
+    """Stored timestamps are UTC (naive ISO). Display converts to IST."""
+    return datetime.now(timezone.utc).replace(tzinfo=None).isoformat(timespec="seconds")
+def now_ist(): return datetime.now(IST)
+def today(): return now_ist().date().isoformat()  # IST calendar day
+def to_ist(iso):
+    """UTC stored timestamp -> IST datetime (for CSV/report display)."""
+    try:
+        return datetime.fromisoformat(str(iso)).replace(tzinfo=timezone.utc).astimezone(IST)
+    except Exception:
+        return None
 
 def hash_secret(s: str) -> str:
     salt = secrets.token_hex(16)
@@ -413,7 +423,7 @@ def add_items(c, rid, order, items, actor, defer_kitchen=False):
 
 def create_order(c, rid, type_, table_id, waiter_id, name, phone, address, items, actor, defer_kitchen=False):
     token = next_counter(c, rid, "token")
-    code = f"ORD-{datetime.now():%y%m%d}-{token:04d}"
+    code = f"ORD-{now_ist():%y%m%d}-{token:04d}"
     status = "pending_confirmation" if defer_kitchen else "new"
     cur = c.execute("INSERT INTO orders(restaurant_id,code,token,type,table_id,waiter_id,customer_name,phone,address,status,created)"
                     " VALUES(?,?,?,?,?,?,?,?,?,?,?)",
@@ -508,7 +518,7 @@ def owner_restaurants(req: Request):
     for r in rows(c.execute("SELECT * FROM restaurants ORDER BY id")):
         d = pub_restaurant(r); d["upi_id"] = r["upi_id"]
         d["staff_count"] = c.execute("SELECT COUNT(*) FROM staff WHERE restaurant_id=? AND active=1", (r["id"],)).fetchone()[0]
-        d["today_orders"] = c.execute("SELECT COUNT(*) FROM orders WHERE restaurant_id=? AND date(created)=?",
+        d["today_orders"] = c.execute("SELECT COUNT(*) FROM orders WHERE restaurant_id=? AND date(created,'+5 hours','+30 minutes')=?",
                                        (r["id"], today())).fetchone()[0]
         out.append(d)
     c.close(); return out
@@ -574,7 +584,7 @@ def staff_login(body: StaffLogin, req: Request):
         c.close(); raise HTTPException(423, "Locked after wrong PINs. Try again in 15 minutes.")
     if not verify(body.pin, st["pin_hash"]):
         failed = st["failed"] + 1
-        locked = (datetime.now() + timedelta(minutes=15)).isoformat(timespec="seconds") if failed >= 5 else None
+        locked = (datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(minutes=15)).isoformat(timespec="seconds") if failed >= 5 else None
         c.execute("UPDATE staff SET failed=?, locked_until=? WHERE id=?", (failed, locked, st["id"]))
         c.commit(); c.close()
         raise HTTPException(401, "Wrong PIN" + (" — locked for 15 minutes" if locked else ""))
@@ -640,9 +650,9 @@ def dashboard(req: Request):
     r = one(c.execute("SELECT online_on FROM restaurants WHERE id=?", (rid,))); d["online_on"] = r["online_on"]
     if role in AMOUNT_ROLES:
         d["today_amount"] = round(c.execute(
-            "SELECT COALESCE(SUM(amount),0) FROM payments WHERE restaurant_id=? AND date(created)=?",
+            "SELECT COALESCE(SUM(amount),0) FROM payments WHERE restaurant_id=? AND date(created,'+5 hours','+30 minutes')=?",
             (rid, today())).fetchone()[0], 2)
-        d["today_orders"] = c.execute("SELECT COUNT(*) FROM orders WHERE restaurant_id=? AND date(created)=?", (rid, today())).fetchone()[0]
+        d["today_orders"] = c.execute("SELECT COUNT(*) FROM orders WHERE restaurant_id=? AND date(created,'+5 hours','+30 minutes')=?", (rid, today())).fetchone()[0]
     if role == "Waiter":
         d["my_orders"] = c.execute("SELECT COUNT(*) FROM orders WHERE restaurant_id=? AND waiter_id=? AND status NOT IN ('paid','cancelled')",
                                    (rid, s["staff"]["id"])).fetchone()[0]
@@ -885,7 +895,10 @@ def send_display(oid: int, req: Request):
     r = one(c.execute("SELECT name,upi_id FROM restaurants WHERE id=?", (s["rid"],)))
     c.commit(); c.close()
     return {"ok": True, "amount": d["balance"], "qr_payload": payload,
-            "payee_name": r["name"], "upi_id": r["upi_id"]}
+            "payee_name": r["name"], "upi_id": r["upi_id"],
+            "subtotal": d["subtotal"], "discount": d["discount"],
+            "discount_percent": o["discount_percent"], "gst": d["gst"],
+            "gst_percent": d["gst_percent"], "total": d["total"]}
 
 @app.post("/api/orders/{oid}/pay")
 def pay_order(oid: int, body: PayIn, req: Request):
@@ -1026,8 +1039,8 @@ def reports(req: Request, day: str = ""):
     s = staff_auth(req); require(s, "Admin", "Cashier"); c = s["_c"]
     day = day or today()
     pays = rows(c.execute("SELECT method, COUNT(*) n, COALESCE(SUM(amount),0) total FROM payments "
-                          "WHERE restaurant_id=? AND date(created)=? GROUP BY method", (s["rid"], day)))
-    orders = rows(c.execute("SELECT * FROM orders WHERE restaurant_id=? AND date(created)=? ORDER BY id", (s["rid"], day)))
+                          "WHERE restaurant_id=? AND date(created,'+5 hours','+30 minutes')=? GROUP BY method", (s["rid"], day)))
+    orders = rows(c.execute("SELECT * FROM orders WHERE restaurant_id=? AND date(created,'+5 hours','+30 minutes')=? ORDER BY id", (s["rid"], day)))
     gst_total = 0; sales = 0
     for o in orders:
         d = order_dict(c, o, "Admin")
@@ -1036,7 +1049,7 @@ def reports(req: Request, day: str = ""):
            "collected": round(sum(p["total"] for p in pays), 2),
            "orders_count": len(orders), "paid_orders": sum(1 for o in orders if o["status"] == "paid"),
            "sales_total": round(sales, 2), "gst_total": round(gst_total, 2),
-           "by_type": rows(c.execute("SELECT type, COUNT(*) n FROM orders WHERE restaurant_id=? AND date(created)=? GROUP BY type",
+           "by_type": rows(c.execute("SELECT type, COUNT(*) n FROM orders WHERE restaurant_id=? AND date(created,'+5 hours','+30 minutes')=? GROUP BY type",
                                      (s["rid"], day)))}
     c.close(); return out
 
@@ -1059,7 +1072,7 @@ def payment_history(c, rid, date_from, date_to, method, q, show_phone=False):
            "(SELECT COALESCE(SUM(p2.amount),0) FROM payments p2 WHERE p2.order_id=p.order_id AND p2.id<=p.id) paid_up_to "
            "FROM payments p JOIN orders o ON o.id=p.order_id "
            "LEFT JOIN tables_ t ON t.id=o.table_id "
-           "WHERE p.restaurant_id=? AND date(p.created) BETWEEN ? AND ?")
+           "WHERE p.restaurant_id=? AND date(p.created,'+5 hours','+30 minutes') BETWEEN ? AND ?")
     args = [rid, date_from, date_to]
     if method == "other":
         sql += " AND p.method NOT IN ('cash','upi','card')"
@@ -1120,7 +1133,10 @@ def export_payments(req: Request, date_from: str = "", date_to: str = "",
                 "Amount (INR)", "Method", "Received by", "Bill total (INR)",
                 "Balance after payment (INR)", "Status"])
     for p in reversed(pays):  # chronological in the file
-        w.writerow([p["created"][:10], p["created"][11:16], p["order_code"], p["token"],
+        ist = to_ist(p["created"])
+        w.writerow([ist.date().isoformat() if ist else p["created"][:10],
+                    ist.strftime("%H:%M") if ist else p["created"][11:16],
+                    p["order_code"], p["token"],
                     p["type_label"], p["table_name"] or "", p["customer_name"], p["phone"],
                     f"{p['amount']:.2f}", p["method"].upper(), p["by_staff"],
                     f"{p['bill_total']:.2f}", f"{p['balance_after']:.2f}", p["status"]])
@@ -1287,10 +1303,18 @@ def public_reservation_cancel(code: str, rcode: str, req: Request, body: CancelI
 def display_state(code: str):
     c = db(); r = restaurant_by_code(c, code)
     d = one(c.execute("SELECT * FROM display_state WHERE restaurant_id=?", (r["id"],)))
-    c.close()
-    if not d: return {"restaurant": r["name"], "amount": None, "upi_id": r["upi_id"]}
-    return {"restaurant": r["name"], "amount": d["amount"], "qr_payload": d["qr_payload"],
-            "payee_name": r["name"], "upi_id": r["upi_id"], "updated": d["updated"]}
+    if not d:
+        c.close(); return {"restaurant": r["name"], "amount": None, "upi_id": r["upi_id"]}
+    out = {"restaurant": r["name"], "amount": d["amount"], "qr_payload": d["qr_payload"],
+           "payee_name": r["name"], "upi_id": r["upi_id"], "updated": d["updated"]}
+    o = one(c.execute("SELECT * FROM orders WHERE id=? AND restaurant_id=?",
+                      (d["order_id"], r["id"])))
+    if o:
+        od = order_dict(c, o, "Admin")
+        out.update(subtotal=od["subtotal"], discount=od["discount"],
+                   discount_percent=o["discount_percent"], gst=od["gst"],
+                   gst_percent=od["gst_percent"], total=od["total"])
+    c.close(); return out
 
 @app.get("/api/qr")
 def qr_png(data: str):
@@ -1305,7 +1329,7 @@ def qr_png(data: str):
 def health():
     try:
         c = db(); c.execute("SELECT 1").fetchone(); c.close()
-        return {"ok": True, "time": now()}
+        return {"ok": True, "time": now(), "time_ist": now_ist().isoformat(timespec="seconds")}
     except Exception:
         return JSONResponse({"ok": False}, status_code=503)
 
