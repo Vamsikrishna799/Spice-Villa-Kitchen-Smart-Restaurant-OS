@@ -718,7 +718,7 @@ async function scrNewOrder(el) {
       <option value="dinein">Dine-in</option><option value="takeaway">Takeaway</option></select>
     <div id="no-table-wrap"><label>Table</label>
       <select id="no-table"><option value="">— Select table —</option>
-      ${tables.map(t => `<option value="${t.id}">${esc(t.name)} (${t.seats} seats)${t.status === "occupied" ? " · occupied" : ""}</option>`).join("")}
+      ${tables.filter(t => t.active !== 0).map(t => `<option value="${t.id}">${esc(t.name)} (${t.seats} seats)${t.status === "occupied" ? " · occupied" : ""}</option>`).join("")}
       </select></div>
     ${waiters.length ? `<label>Assign waiter</label><select id="no-waiter">
       <option value="">— Unassigned —</option>
@@ -1031,17 +1031,62 @@ async function ticketStatus(tid, status) {
 }
 
 /* ---- tables ---- */
+let tableEditCache = [];
 async function scrTables(el) {
   const tables = await GET("/api/tables");
-  el.innerHTML = `<h1>Tables</h1><div class="grid c2">
-    ${tables.map(t => `<div class="card table-tile ${t.status}"
+  tableEditCache = tables;
+  const canEdit = ["Admin", "Manager"].includes(S.staff.role);
+  const active = tables.filter(t => t.active !== 0);
+  const removed = tables.filter(t => t.active === 0);
+  el.innerHTML = `<div class="spread"><h1>Tables</h1>
+    ${canEdit ? `<button class="btn small" onclick="tableModal()">＋ Add table</button>` : ""}</div>
+    ${canEdit ? `<p class="small muted">Tap a table to open its order. Use Edit / Remove to change the arrangement.</p>` : ""}
+    <div class="grid c2">
+    ${active.map(t => `<div class="card table-tile ${t.status}"
       onclick="${t.order ? `orderDetail(${t.order.id})` : `appShell('neworder')`}">
       <div class="tshape">${esc(t.name)}</div>
       <div class="tname">Table ${esc(t.name)}</div>
       <div class="small muted">${t.seats} seats</div>
       ${statusBadge(t.status)}
       ${t.order ? `<div class="small" style="margin-top:.4rem">${esc(t.order.code)} · ${esc(t.order.status)}</div>` : ""}
-    </div>`).join("")}</div>`;
+      ${canEdit ? `<div class="row" style="margin-top:.6rem;justify-content:center">
+        <button class="btn ghost small" onclick="event.stopPropagation();tableModalById(${t.id})">✏️ Edit</button>
+        <button class="btn ghost small" onclick="event.stopPropagation();removeTable(${t.id})">Remove</button>
+      </div>` : ""}
+    </div>`).join("")}</div>
+    ${canEdit && removed.length ? `<div class="card"><h2>Removed tables</h2>
+      ${removed.map(t => `<div class="menu-item"><span>Table <b>${esc(t.name)}</b>
+        <span class="small muted">· ${t.seats} seats</span></span>
+        <button class="btn ghost small" onclick="restoreTable(${t.id})">Restore</button></div>`).join("")}
+    </div>` : ""}`;
+}
+function tableModalById(id) { tableModal(tableEditCache.find(x => x.id === id) || null); }
+function tableModal(t = null) {
+  modal(`<h2>${t ? "Edit" : "Add"} table</h2><div id="tb-err"></div>
+    <label>Table name / number</label><input id="tb-name" value="${t ? esc(t.name) : ""}" placeholder="T13, Family-1…">
+    <label>Capacity (seats)</label><input id="tb-seats" type="number" min="1" max="50" value="${t ? t.seats : 4}">
+    <div class="row"><button class="btn" onclick="saveTable(${t ? t.id : "null"})">Save table</button>
+    <button class="btn ghost" onclick="closeModal()">Cancel</button></div>`);
+}
+async function saveTable(id) {
+  const body = {name: $("#tb-name").value, seats: Number($("#tb-seats").value)};
+  if (!body.name.trim() || !(body.seats >= 1 && body.seats <= 50)) {
+    $("#tb-err").innerHTML = errBox(new Error("Enter table name and capacity 1-50")); return;
+  }
+  try {
+    if (id) await PUT(`/api/tables/${id}`, body); else await POST("/api/tables", body);
+    closeModal(); toast("Table saved ✓"); appShell("tables");
+  } catch (e) { $("#tb-err").innerHTML = errBox(e); }
+}
+async function removeTable(id) {
+  const t = tableEditCache.find(x => x.id === id);
+  if (!confirm(`Remove Table ${t ? t.name : ""}? You can restore it later.`)) return;
+  try { await DEL(`/api/tables/${id}`); toast("Table removed"); appShell("tables"); }
+  catch (e) { toast(e.message); }
+}
+async function restoreTable(id) {
+  try { await POST(`/api/tables/${id}/restore`, {}); toast("Table restored ✓"); appShell("tables"); }
+  catch (e) { toast(e.message); }
 }
 
 /* ---- menu management ---- */
@@ -1051,7 +1096,8 @@ async function scrMenu(el) {
   menuEditCache = menu;
   const cats = [...new Set(menu.map(m => m.category))];
   el.innerHTML = `<div class="spread"><h1>Menu</h1>
-    ${canEdit ? `<button class="btn small" onclick="menuItemModal()">Add item</button>` : ""}</div>
+    ${canEdit ? `<button class="btn small" onclick="menuItemModal()">＋ Add food item</button>` : ""}</div>
+    ${canEdit ? `<p class="small muted">Edit price/name, switch availability, or delete any item below.</p>` : ""}
     ${cats.map(cat => `<div class="card"><h2>${esc(cat)}</h2>
       ${menu.filter(m => m.category === cat).map(m => `
       <div class="menu-item"><div>
@@ -1059,8 +1105,9 @@ async function scrMenu(el) {
         <div class="small muted">${m.price !== undefined ? inr(m.price) + " · " : ""}Stock ${m.stock}
           ${m.available ? "" : ' · <span class="badge bad">Unavailable</span>'}</div></div>
         ${canEdit ? `<div class="row">
-          <button class="btn ghost small" onclick="menuItemModalById(${m.id})">Edit</button>
-          ${S.staff.role === "Admin" ? `<button class="btn ghost small" onclick="deleteMenuItem(${m.id})">Delete</button>` : ""}
+          <button class="btn ghost small" onclick="toggleMenuAvail(${m.id},${m.available ? 0 : 1})">${m.available ? "Make unavailable" : "Make available"}</button>
+          <button class="btn ghost small" onclick="menuItemModalById(${m.id})">✏️ Edit</button>
+          <button class="btn ghost small" onclick="deleteMenuItem(${m.id})">Delete</button>
         </div>` : ""}
       </div>`).join("")}</div>`).join("")}`;
 }
@@ -1092,6 +1139,11 @@ async function saveMenuItem(id) {
     if (id) await PUT(`/api/menu/${id}`, body); else await POST("/api/menu", body);
     closeModal(); toast("Menu saved ✓"); appShell("menu");
   } catch (e) { $("#mi-err").innerHTML = errBox(e); }
+}
+async function toggleMenuAvail(id, available) {
+  try { await POST(`/api/menu/${id}/availability`, {available});
+    toast(available ? "Item available ✓" : "Item unavailable"); appShell("menu"); }
+  catch (e) { toast(e.message); }
 }
 async function deleteMenuItem(id) {
   if (!confirm("Delete this menu item?")) return;

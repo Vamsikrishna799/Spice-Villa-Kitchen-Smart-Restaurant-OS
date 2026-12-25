@@ -83,7 +83,10 @@ staff PINs under Staff → Edit.
    passcode, staff, menu, data — fully separate), set location/UPI, activate
    or deactivate. Give the app to another restaurant by creating it here.
 10. **Edit from inside**: Admin edits menu/prices/stock, staff, location, UPI,
-   GST %, online ON/OFF — no code changes needed.
+   GST %, online ON/OFF — no code changes needed. Admin/Manager can add, edit,
+   remove and restore tables (Tables screen) and add/edit/delete food items or
+   switch their availability (Menu screen). A table with an active order or an
+   upcoming booking cannot be removed until that is finished/cancelled.
 
 ## Install as an app (Android)
 

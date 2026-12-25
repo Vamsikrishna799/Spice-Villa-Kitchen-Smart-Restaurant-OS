@@ -159,7 +159,7 @@ CREATE TABLE IF NOT EXISTS staff(id INTEGER PRIMARY KEY, restaurant_id INT, name
   pin_hash TEXT, must_change INT DEFAULT 1, failed INT DEFAULT 0, locked_until TEXT, active INT DEFAULT 1, token_version INT DEFAULT 0);
 CREATE TABLE IF NOT EXISTS menu_items(id INTEGER PRIMARY KEY, restaurant_id INT, name TEXT, category TEXT,
   price REAL, veg INT DEFAULT 1, available INT DEFAULT 1, stock INT DEFAULT 50);
-CREATE TABLE IF NOT EXISTS tables_(id INTEGER PRIMARY KEY, restaurant_id INT, name TEXT, seats INT DEFAULT 4, status TEXT DEFAULT 'free');
+CREATE TABLE IF NOT EXISTS tables_(id INTEGER PRIMARY KEY, restaurant_id INT, name TEXT, seats INT DEFAULT 4, status TEXT DEFAULT 'free', active INT DEFAULT 1);
 CREATE TABLE IF NOT EXISTS orders(id INTEGER PRIMARY KEY, restaurant_id INT, code TEXT, token INT, type TEXT,
   table_id INT, waiter_id INT, customer_name TEXT DEFAULT '', phone TEXT DEFAULT '', address TEXT DEFAULT '',
   status TEXT DEFAULT 'new', discount_percent REAL DEFAULT 0, created TEXT);
@@ -210,6 +210,9 @@ def seed():
         c.execute("ALTER TABLE owners ADD COLUMN recovery_hash TEXT DEFAULT ''")
     if "token_version" not in cols:
         c.execute("ALTER TABLE owners ADD COLUMN token_version INT DEFAULT 0")
+    tcols = [r[1] for r in c.execute("PRAGMA table_info(tables_)")]
+    if "active" not in tcols:
+        c.execute("ALTER TABLE tables_ ADD COLUMN active INT DEFAULT 1")
     scols = [r[1] for r in c.execute("PRAGMA table_info(staff)")]
     if "token_version" not in scols:
         c.execute("ALTER TABLE staff ADD COLUMN token_version INT DEFAULT 0")
@@ -339,6 +342,8 @@ class StaffLogin(BaseModel): code: str = Field(max_length=30); staff_id: int; pi
 class PinChange(BaseModel): current: str; new: str
 class StaffIn(BaseModel): name: str; role: str; shift: str = "Flexible"; pin: str = "1234"
 class MenuIn(BaseModel): name: str; category: str; price: float; veg: int = 1; available: int = 1; stock: int = 50
+class MenuAvailIn(BaseModel): available: int
+class TableIn(BaseModel): name: str; seats: int = 4
 class ItemIn(BaseModel): menu_item_id: int; qty: int = 1; note: str = ""
 class OrderIn(BaseModel):
     type: str = "dinein"; table_id: int | None = None; waiter_id: int | None = None
@@ -645,7 +650,7 @@ def dashboard(req: Request):
     d["active_orders"] = c.execute("SELECT COUNT(*) FROM orders WHERE restaurant_id=? AND status NOT IN ('paid','cancelled','rejected','no_show')", (rid,)).fetchone()[0]
     d["pending_confirmation"] = c.execute("SELECT COUNT(*) FROM orders WHERE restaurant_id=? AND status='pending_confirmation'", (rid,)).fetchone()[0]
     d["kitchen_pending"] = c.execute("SELECT COUNT(*) FROM kitchen_tickets WHERE restaurant_id=? AND status IN ('pending','preparing')", (rid,)).fetchone()[0]
-    d["tables_free"] = c.execute("SELECT COUNT(*) FROM tables_ WHERE restaurant_id=? AND status='free'", (rid,)).fetchone()[0]
+    d["tables_free"] = c.execute("SELECT COUNT(*) FROM tables_ WHERE restaurant_id=? AND status='free' AND COALESCE(active,1)=1", (rid,)).fetchone()[0]
     d["today_reservations"] = c.execute("SELECT COUNT(*) FROM reservations WHERE restaurant_id=? AND rdate=? AND status='booked'", (rid, today())).fetchone()[0]
     r = one(c.execute("SELECT online_on FROM restaurants WHERE id=?", (rid,))); d["online_on"] = r["online_on"]
     if role in AMOUNT_ROLES:
@@ -667,44 +672,128 @@ def get_menu(req: Request):
         for m in out: m.pop("price", None)
     c.close(); return out
 
+def _menu_values(body):
+    name, category = clean(body.name, 80), clean(body.category, 40) or "General"
+    if not name or not (0 <= body.price <= 100000):
+        raise HTTPException(400, "Enter a valid item name and price")
+    return (name, category, round(body.price, 2), 1 if body.veg else 0,
+            1 if body.available else 0, max(0, min(body.stock, 100000)))
+
 @app.post("/api/menu")
 def add_menu(body: MenuIn, req: Request):
     s = staff_auth(req); require(s, "Admin", "Manager"); c = s["_c"]
-    if not body.name.strip() or not (0 <= body.price <= 100000):
-        c.close(); raise HTTPException(400, "Enter a valid item name and price")
+    try: vals = _menu_values(body)
+    except HTTPException: c.close(); raise
     cur = c.execute("INSERT INTO menu_items(restaurant_id,name,category,price,veg,available,stock) VALUES(?,?,?,?,?,?,?)",
-                    (s["rid"], clean(body.name, 80), clean(body.category, 40), body.price, body.veg, body.available, max(0, min(body.stock, 100000))))
-    audit(c, s["rid"], s["staff"]["name"], f"Menu item added: {body.name}")
+                    (s["rid"],) + vals)
+    audit(c, s["rid"], s["staff"]["name"], f"Menu item added: {vals[0]}")
     c.commit(); c.close(); return {"ok": True, "id": cur.lastrowid}
 
 @app.put("/api/menu/{mid}")
 def edit_menu(mid: int, body: MenuIn, req: Request):
     s = staff_auth(req); require(s, "Admin", "Manager"); c = s["_c"]
+    try: vals = _menu_values(body)
+    except HTTPException: c.close(); raise
     cur = c.execute("UPDATE menu_items SET name=?,category=?,price=?,veg=?,available=?,stock=? WHERE id=? AND restaurant_id=?",
-                    (body.name.strip(), body.category.strip(), body.price, body.veg, body.available, body.stock, mid, s["rid"]))
+                    vals + (mid, s["rid"]))
     if cur.rowcount == 0: c.close(); raise HTTPException(404, "Menu item not found")
+    audit(c, s["rid"], s["staff"]["name"], f"Menu item edited: {vals[0]}")
     c.commit(); c.close(); return {"ok": True}
+
+@app.post("/api/menu/{mid}/availability")
+def menu_availability(mid: int, body: MenuAvailIn, req: Request):
+    s = staff_auth(req); require(s, "Admin", "Manager"); c = s["_c"]
+    m = one(c.execute("SELECT name FROM menu_items WHERE id=? AND restaurant_id=?", (mid, s["rid"])))
+    if not m: c.close(); raise HTTPException(404, "Menu item not found")
+    avail = 1 if body.available else 0
+    c.execute("UPDATE menu_items SET available=? WHERE id=? AND restaurant_id=?", (avail, mid, s["rid"]))
+    audit(c, s["rid"], s["staff"]["name"],
+          f"Menu item {'made available' if avail else 'made unavailable'}: {m['name']}")
+    c.commit(); c.close(); return {"ok": True, "available": avail}
 
 @app.delete("/api/menu/{mid}")
 def del_menu(mid: int, req: Request):
-    s = staff_auth(req); require(s, "Admin"); c = s["_c"]
+    s = staff_auth(req); require(s, "Admin", "Manager"); c = s["_c"]
+    m = one(c.execute("SELECT name FROM menu_items WHERE id=? AND restaurant_id=?", (mid, s["rid"])))
+    if not m: c.close(); raise HTTPException(404, "Menu item not found")
     c.execute("DELETE FROM menu_items WHERE id=? AND restaurant_id=?", (mid, s["rid"]))
+    audit(c, s["rid"], s["staff"]["name"], f"Menu item deleted: {m['name']}")
     c.commit(); c.close(); return {"ok": True}
 
 @app.get("/api/tables")
 def get_tables(req: Request):
     s = staff_auth(req); c = s["_c"]
-    out = rows(c.execute("SELECT * FROM tables_ WHERE restaurant_id=? ORDER BY id", (s["rid"],)))
+    out = rows(c.execute("SELECT * FROM tables_ WHERE restaurant_id=? ORDER BY COALESCE(active,1) DESC, id", (s["rid"],)))
     for t in out:
+        t["active"] = 1 if t.get("active") is None else t["active"]
         o = one(c.execute("SELECT id,code,status,waiter_id FROM orders WHERE restaurant_id=? AND table_id=? "
-                          "AND status NOT IN ('paid','cancelled') ORDER BY id DESC", (s["rid"], t["id"])))
+                          "AND status NOT IN ('paid','cancelled','rejected','no_show') ORDER BY id DESC", (s["rid"], t["id"])))
         t["order"] = o
     c.close(); return out
+
+def _table_values(c, rid, body, exclude_id=None):
+    name = clean(body.name, 20)
+    if not name: raise HTTPException(400, "Enter a table name or number")
+    if not (1 <= body.seats <= 50): raise HTTPException(400, "Capacity must be 1-50 seats")
+    dup = one(c.execute("SELECT id FROM tables_ WHERE restaurant_id=? AND COALESCE(active,1)=1 "
+                        "AND LOWER(name)=LOWER(?) AND id IS NOT ?", (rid, name, exclude_id)))
+    if dup: raise HTTPException(409, f"Table {name} already exists")
+    return name, body.seats
+
+@app.post("/api/tables")
+def add_table(body: TableIn, req: Request):
+    s = staff_auth(req); require(s, "Admin", "Manager"); c = s["_c"]
+    try: name, seats = _table_values(c, s["rid"], body)
+    except HTTPException: c.close(); raise
+    cur = c.execute("INSERT INTO tables_(restaurant_id,name,seats,status,active) VALUES(?,?,?,'free',1)",
+                    (s["rid"], name, seats))
+    audit(c, s["rid"], s["staff"]["name"], f"Table added: {name} ({seats} seats)")
+    c.commit(); c.close(); return {"ok": True, "id": cur.lastrowid}
+
+@app.put("/api/tables/{tid}")
+def edit_table(tid: int, body: TableIn, req: Request):
+    s = staff_auth(req); require(s, "Admin", "Manager"); c = s["_c"]
+    t = one(c.execute("SELECT * FROM tables_ WHERE id=? AND restaurant_id=?", (tid, s["rid"])))
+    if not t: c.close(); raise HTTPException(404, "Table not found")
+    try: name, seats = _table_values(c, s["rid"], body, exclude_id=tid)
+    except HTTPException: c.close(); raise
+    c.execute("UPDATE tables_ SET name=?,seats=? WHERE id=? AND restaurant_id=?", (name, seats, tid, s["rid"]))
+    audit(c, s["rid"], s["staff"]["name"], f"Table edited: {t['name']} -> {name} ({seats} seats)")
+    c.commit(); c.close(); return {"ok": True}
+
+@app.delete("/api/tables/{tid}")
+def remove_table(tid: int, req: Request):
+    s = staff_auth(req); require(s, "Admin", "Manager"); c = s["_c"]
+    t = one(c.execute("SELECT * FROM tables_ WHERE id=? AND restaurant_id=?", (tid, s["rid"])))
+    if not t: c.close(); raise HTTPException(404, "Table not found")
+    o = one(c.execute("SELECT code FROM orders WHERE restaurant_id=? AND table_id=? "
+                      "AND status NOT IN ('paid','cancelled','rejected','no_show') ORDER BY id DESC", (s["rid"], tid)))
+    if o:
+        c.close(); raise HTTPException(409, f"Cannot remove Table {t['name']}: order {o['code']} is still active on it. Finish or cancel that order first.")
+    r = one(c.execute("SELECT code,rdate,rtime FROM reservations WHERE restaurant_id=? AND table_id=? "
+                      "AND status='booked' AND rdate>=? ORDER BY rdate,rtime", (s["rid"], tid, today())))
+    if r:
+        c.close(); raise HTTPException(409, f"Cannot remove Table {t['name']}: booking {r['code']} on {r['rdate']} {r['rtime']} is on it. Cancel or move that booking first.")
+    c.execute("UPDATE tables_ SET active=0,status='free' WHERE id=? AND restaurant_id=?", (tid, s["rid"]))
+    audit(c, s["rid"], s["staff"]["name"], f"Table removed: {t['name']}")
+    c.commit(); c.close(); return {"ok": True}
+
+@app.post("/api/tables/{tid}/restore")
+def restore_table(tid: int, req: Request):
+    s = staff_auth(req); require(s, "Admin", "Manager"); c = s["_c"]
+    t = one(c.execute("SELECT * FROM tables_ WHERE id=? AND restaurant_id=?", (tid, s["rid"])))
+    if not t: c.close(); raise HTTPException(404, "Table not found")
+    dup = one(c.execute("SELECT id FROM tables_ WHERE restaurant_id=? AND COALESCE(active,1)=1 AND LOWER(name)=LOWER(?) AND id<>?",
+                        (s["rid"], t["name"], tid)))
+    if dup: c.close(); raise HTTPException(409, f"Table {t['name']} already exists")
+    c.execute("UPDATE tables_ SET active=1,status='free' WHERE id=? AND restaurant_id=?", (tid, s["rid"]))
+    audit(c, s["rid"], s["staff"]["name"], f"Table restored: {t['name']}")
+    c.commit(); c.close(); return {"ok": True}
 
 @app.post("/api/tables/{tid}/free")
 def free_table(tid: int, req: Request):
     s = staff_auth(req); require(s, "Admin", "Manager", "Cashier", "Waiter"); c = s["_c"]
-    c.execute("UPDATE tables_ SET status='free' WHERE id=? AND restaurant_id=?", (tid, s["rid"]))
+    c.execute("UPDATE tables_ SET status='free' WHERE id=? AND restaurant_id=? AND COALESCE(active,1)=1", (tid, s["rid"]))
     c.commit(); c.close(); return {"ok": True}
 
 # ---------- orders ----------
@@ -724,7 +813,7 @@ def new_order(body: OrderIn, req: Request):
     s = staff_auth(req); require(s, "Admin", "Manager", "Cashier", "Waiter"); c = s["_c"]
     waiter_id = body.waiter_id
     if s["staff"]["role"] == "Waiter": waiter_id = s["staff"]["id"]
-    if body.table_id and not one(c.execute("SELECT id FROM tables_ WHERE id=? AND restaurant_id=?", (body.table_id, s["rid"]))):
+    if body.table_id and not one(c.execute("SELECT id FROM tables_ WHERE id=? AND restaurant_id=? AND COALESCE(active,1)=1", (body.table_id, s["rid"]))):
         c.close(); raise HTTPException(400, "Table not found")
     try:
         phone = validate_phone(body.phone, required=False)
@@ -1207,7 +1296,7 @@ def reservation_status(rid_: int, body: StatusIn, req: Request):
 def public_info(code: str):
     c = db(); r = restaurant_by_code(c, code)
     menu = rows(c.execute("SELECT id,name,category,price,veg,available FROM menu_items WHERE restaurant_id=? AND available=1 ORDER BY category,name", (r["id"],)))
-    tables = rows(c.execute("SELECT id,name,seats FROM tables_ WHERE restaurant_id=? ORDER BY id", (r["id"],)))
+    tables = rows(c.execute("SELECT id,name,seats FROM tables_ WHERE restaurant_id=? AND COALESCE(active,1)=1 ORDER BY id", (r["id"],)))
     c.close(); return {"restaurant": pub_restaurant(r), "menu": menu, "tables": tables}
 
 @app.post("/api/public/{code}/order")
@@ -1250,6 +1339,8 @@ def public_reserve(code: str, body: ReservationIn, req: Request):
     if body.rdate < today():
         c.close(); raise HTTPException(400, "Choose today or a future date")
     table_id = body.table_id
+    if table_id and not one(c.execute("SELECT id FROM tables_ WHERE id=? AND restaurant_id=? AND COALESCE(active,1)=1", (table_id, r["id"]))):
+        c.close(); raise HTTPException(400, "Table not found")
     if table_id:
         clash = c.execute("SELECT id FROM reservations WHERE restaurant_id=? AND table_id=? AND rdate=? AND rtime=? AND status='booked'",
                           (r["id"], table_id, body.rdate, body.rtime)).fetchone()
@@ -1258,7 +1349,7 @@ def public_reserve(code: str, body: ReservationIn, req: Request):
     else:
         booked = {x[0] for x in c.execute("SELECT table_id FROM reservations WHERE restaurant_id=? AND rdate=? AND rtime=? AND status='booked'",
                                           (r["id"], body.rdate, body.rtime))}
-        free = [t for t in rows(c.execute("SELECT * FROM tables_ WHERE restaurant_id=? ORDER BY seats", (r["id"],)))
+        free = [t for t in rows(c.execute("SELECT * FROM tables_ WHERE restaurant_id=? AND COALESCE(active,1)=1 ORDER BY seats", (r["id"],)))
                 if t["id"] not in booked and t["seats"] >= body.guests]
         if not free:
             c.close(); raise HTTPException(409, "No table available at that time. Try another time.")
