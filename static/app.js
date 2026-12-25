@@ -283,6 +283,7 @@ function landing(prefillCode = "") {
     <div class="logo-badge" style="margin:0 auto .9rem">SV</div>
     <h1>Spice Villa's Kitchen</h1>
     <hr class="brand-rule"><p class="tagline">Smart Restaurant OS</p>
+    <div class="food-art" aria-hidden="true">${icon("flame")}${icon("kitchen","mid")}${icon("flame")}</div>
     <div style="height:.7rem"></div>
     <div id="land-err"></div>
     <label style="text-align:left;display:block">Restaurant code</label>
@@ -1273,6 +1274,7 @@ function publicShell(restaurant, inner) {
       <div class="logo-badge" style="margin:0 auto">SV</div>
       <h1>${esc(restaurant.name)}</h1>
       <hr class="brand-rule"><p class="tagline">Kitchen · Dining · Takeaway</p>
+      <div class="food-art" aria-hidden="true">${icon("flame")}${icon("kitchen","mid")}${icon("flame")}</div>
       <p class="meta">${restaurant.location ? `<span>${esc(restaurant.location)}</span>` : ""}
       ${restaurant.phone ? `<span>${esc(restaurant.phone)}</span>` : ""}</p>
     </div>${inner}

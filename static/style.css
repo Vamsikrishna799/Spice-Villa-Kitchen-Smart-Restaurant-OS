@@ -352,3 +352,46 @@ tr:last-child td{border-bottom:0}
   border:1px solid var(--line2);background:rgba(255,255,255,.04);color:var(--ink2);
   font-size:1rem;cursor:pointer}
 .modal-x:hover{border-color:rgba(201,162,75,.45);color:var(--gold2)}
+
+/* ---------- premium material layer: glass, light, texture ---------- */
+body::before{content:"";position:fixed;inset:0;pointer-events:none;z-index:0;opacity:.5;
+  background:
+    radial-gradient(700px 340px at 78% -6%,rgba(255,196,110,.16),transparent 62%),
+    radial-gradient(620px 360px at 8% 108%,rgba(156,34,51,.20),transparent 62%),
+    repeating-linear-gradient(45deg,rgba(255,235,200,.016) 0 2px,transparent 2px 7px),
+    repeating-linear-gradient(-45deg,rgba(0,0,0,.05) 0 2px,transparent 2px 9px)}
+.shell,.auth-wrap,.display-wrap,.main{position:relative;z-index:1}
+.card,.auth-card,.modal,.ticket,.table-tile,.staff-tile,.pin-pad button{
+  backdrop-filter:blur(10px) saturate(1.15);-webkit-backdrop-filter:blur(10px) saturate(1.15);
+  box-shadow:0 16px 38px rgba(24,10,6,.42),inset 0 1px 0 rgba(255,240,210,.14),inset 0 -1px 0 rgba(0,0,0,.25)}
+.card{background:linear-gradient(165deg,rgba(92,68,50,.88),rgba(58,43,35,.94))}
+.auth-card{background:linear-gradient(170deg,rgba(96,70,50,.92),rgba(56,40,31,.96));
+  box-shadow:0 30px 70px rgba(20,8,5,.55),inset 0 1px 0 rgba(255,240,210,.2)}
+.hero{background:
+  radial-gradient(520px 240px at 88% -30%,rgba(255,205,120,.28),transparent 62%),
+  linear-gradient(125deg,rgba(168,38,58,.92),rgba(102,29,38,.94) 55%,rgba(78,52,34,.97));
+  box-shadow:0 22px 48px rgba(60,12,18,.5),inset 0 1px 0 rgba(255,235,200,.22)}
+.sidebar{background:
+  radial-gradient(360px 220px at 50% -8%,rgba(255,196,110,.14),transparent 65%),
+  linear-gradient(185deg,#5d1f2b 0%,#402320 55%,#35261f 100%)}
+.topbar{position:sticky;top:0;z-index:30;margin:-.4rem -.4rem 1rem;padding:.65rem .8rem;border-radius:16px;
+  background:rgba(58,42,32,.72);backdrop-filter:blur(14px) saturate(1.2);
+  -webkit-backdrop-filter:blur(14px) saturate(1.2);
+  border:1px solid rgba(227,197,124,.18);box-shadow:0 10px 26px rgba(24,10,6,.3)}
+.btn{transition:transform .12s ease,box-shadow .2s ease,filter .2s ease}
+.card.clickable,.staff-tile,.table-tile,.nav-item,.chip,.menu-item{transition:all .18s ease}
+@keyframes floaty{0%,100%{transform:translateY(0)}50%{transform:translateY(-6px)}}
+.logo-badge{animation:floaty 5s ease-in-out infinite;
+  box-shadow:0 18px 40px rgba(90,16,28,.55),0 0 0 6px rgba(227,197,124,.08),inset 0 1px 0 rgba(255,255,255,.25)}
+.auth-wrap::after,.public-hero::after{content:"";position:absolute;left:50%;top:8%;width:min(560px,88vw);height:300px;
+  transform:translateX(-50%);pointer-events:none;border-radius:50%;
+  background:radial-gradient(closest-side,rgba(255,205,120,.16),transparent 72%);filter:blur(6px)}
+.public-hero{position:relative}
+.public-hero>*{position:relative;z-index:1}
+.food-art{display:flex;justify-content:center;gap:1.1rem;margin:.4rem 0 .2rem;color:var(--gold2);opacity:.92}
+.food-art svg{width:34px;height:34px;filter:drop-shadow(0 6px 12px rgba(0,0,0,.4))}
+.food-art .mid{width:46px;height:46px;color:var(--gold)}
+.stat{position:relative;overflow:hidden}
+.stat::after{content:"";position:absolute;inset:0;pointer-events:none;
+  background:linear-gradient(115deg,transparent 30%,rgba(255,240,210,.07) 48%,transparent 62%)}
+@media (prefers-reduced-motion:reduce){.logo-badge{animation:none}*{transition:none!important}}
