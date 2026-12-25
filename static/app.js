@@ -317,16 +317,33 @@ async function openRestaurant() {
     btn.disabled = false; btn.textContent = "Open Restaurant";
   }
 }
+const ROLE_ORDER = ["Admin", "Manager", "Cashier", "Waiter", "Kitchen"];
+function staffByRole(list) {
+  return ROLE_ORDER.map(role => [role, list.filter(s => s.role === role)])
+    .filter(([, members]) => members.length)
+    .concat([["Team", list.filter(s => !ROLE_ORDER.includes(s.role))]]
+      .filter(([, members]) => members.length));
+}
 function staffSelect(code, restaurant, staff) {
   $("#app").innerHTML = `
-  <div class="auth-wrap"><div class="auth-card" style="max-width:560px">
+  <div class="auth-wrap"><div class="auth-card staff-auth">
     <div class="logo-badge small" style="margin:0 auto .7rem">SV</div>
     <h1>${esc(restaurant.name)}</h1><hr class="brand-rule">
-    <p class="muted">${esc(restaurant.location || "Select your profile to sign in")}</p>
-    <div class="staff-grid">
-      ${staff.map(s => `<div class="staff-tile" role="button" tabindex="0" onclick="pinPadById(${s.id})">
-        <div class="avatar">${initials(s.name)}</div><b>${esc(s.name)}</b>
-        <div class="small muted">${esc(s.role)} · ${esc(s.shift)} shift</div></div>`).join("")}
+    <p class="muted" style="margin:.2rem 0 0">Who's working?</p>
+    <p class="small muted" style="margin:.25rem 0 0">${esc(restaurant.location || "Select your profile to sign in")}</p>
+    <div class="staff-groups">
+      ${staffByRole(staff).map(([role, members]) => `
+      <section class="staff-group">
+        <div class="staff-group-head"><span>${esc(role)}</span><span class="staff-count">${members.length}</span></div>
+        ${members.map(s => `<button type="button" class="staff-row" onclick="pinPadById(${s.id})"
+            aria-label="Sign in as ${esc(s.name)}, ${esc(s.role)}">
+          <span class="avatar staff-avatar">${initials(s.name)}</span>
+          <span class="staff-row-main"><b>${esc(s.name)}</b>
+            <span class="small muted">${esc(s.role)} · ${esc(s.shift)} shift</span></span>
+          <span class="staff-status" title="Active"></span>
+          <span class="staff-chevron" aria-hidden="true">›</span>
+        </button>`).join("")}
+      </section>`).join("")}
     </div>
     <div class="row" style="justify-content:center">
       <button class="btn ghost" onclick="goBack()">← Back</button>
@@ -489,16 +506,31 @@ async function showNotifications() {
 /* ================= screens ================= */
 async function scrDashboard(el) {
   const d = await GET("/api/dashboard");
+  const role = S.staff.role;
+  const canKitchen = ["Admin", "Manager", "Kitchen"].includes(role);
+  const canBookings = ["Admin", "Manager", "Cashier"].includes(role);
+  // [icon, label, value, sub, onclick, viewLabel]
   const cards = [];
   if (d.today_amount !== undefined)
-    cards.push(["wallet", "Today's amount", inr(d.today_amount), `${d.today_orders} orders today`]);
+    cards.push(["wallet", "Today's amount", inr(d.today_amount), `${d.today_orders} orders today`,
+      "appShell('payments')", "View payments"]);
   if (d.pending_confirmation)
-    cards.push(["bell", "Pending confirmation", d.pending_confirmation, "online orders to confirm"]);
-  cards.push(["orders", "Active orders", d.active_orders, "not yet paid"]);
-  cards.push(["kitchen", "Kitchen pending", d.kitchen_pending, "tickets"]);
-  cards.push(["tables", "Tables free", d.tables_free, "ready for guests"]);
-  cards.push(["calendar", "Bookings today", d.today_reservations, "reservations"]);
-  if (d.my_orders !== undefined) cards.push(["staff", "My orders", d.my_orders, `${d.unread} new notifications`]);
+    cards.push(["bell", "Pending confirmation", d.pending_confirmation, "online orders to confirm",
+      "orderFilter='pending_confirmation';appShell('orders')", "Confirm orders"]);
+  cards.push(["orders", "Active orders", d.active_orders, "not yet paid",
+    role === "Kitchen" ? "appShell('kitchen')" : "orderFilter='';appShell('orders')",
+    role === "Kitchen" ? "View kitchen" : "View orders"]);
+  cards.push(["kitchen", "Kitchen pending", d.kitchen_pending, "tickets",
+    canKitchen ? "appShell('kitchen')" : "orderFilter='preparing';appShell('orders')",
+    canKitchen ? "View kitchen" : "View preparing"]);
+  cards.push(["tables", "Tables free", d.tables_free, "ready for guests",
+    "appShell('tables')", "View tables"]);
+  cards.push(["calendar", "Bookings today", d.today_reservations, "reservations",
+    canBookings ? "appShell('reservations')" : "appShell('tables')",
+    canBookings ? "View bookings" : "View tables"]);
+  if (d.my_orders !== undefined)
+    cards.push(["staff", "My orders", d.my_orders, `${d.unread} new notifications`,
+      "orderFilter='';appShell('orders')", "View my orders"]);
   el.innerHTML = `<div class="hero"><p class="tagline" style="margin:0 0 .3rem">${esc(S.restaurant.name)}</p>
     <h1 id="dash-greeting">${greeting()}, ${esc(d.name)}</h1>
     <div class="sub">${esc(S.staff.role)} · <span class="live-clock"></span></div></div>
@@ -509,10 +541,13 @@ async function scrDashboard(el) {
              onchange="toggleOnline(this.checked)"><span class="track"></span></label>`
         : statusBadge(d.online_on ? "ready" : "cancelled").replace(/ready|cancelled/, d.online_on ? "ON" : "OFF")}
     </div>
-    <div class="grid c2">${cards.map(c => `<div class="card stat ${c[1] === "Pending confirmation" ? "clickable" : ""}"
-      ${c[1] === "Pending confirmation" ? `onclick="orderFilter='pending_confirmation';appShell('orders')"` : ""}>
-      <div class="stat-ic">${icon(c[0])}</div>
-      <div class="lbl">${c[1]}</div><div class="num">${c[2]}</div><div class="small muted">${c[3]}</div></div>`).join("")}</div>
+    <div class="grid c2">${cards.map(c => `<div class="card stat clickable" role="button" tabindex="0"
+      aria-label="${c[1]}: ${c[2]}. ${c[5]}" onclick="${c[4]}"
+      onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();${c[4]}}">
+      <div class="stat-top"><div class="stat-ic">${icon(c[0])}</div>
+        <span class="stat-arrow" aria-hidden="true">›</span></div>
+      <div class="lbl">${c[1]}</div><div class="num">${c[2]}</div><div class="small muted">${c[3]}</div>
+      <div class="stat-view">${c[5]} <span aria-hidden="true">→</span></div></div>`).join("")}</div>
     <div class="row">
       ${["Admin","Manager","Cashier","Waiter"].includes(S.staff.role)
         ? `<button class="btn" onclick="appShell('neworder')">${icon("plus")} New Order</button>
@@ -702,19 +737,22 @@ async function orderDetail(oid) {
     <p class="muted">Token ${o.token} · ${esc(o.type)}${o.table_name ? " · Table " + esc(o.table_name) : ""}
       ${o.customer_name ? " · " + esc(o.customer_name) : ""}${o.phone ? " · " + esc(o.phone) : ""}
       ${o.waiter_name ? " · Waiter: " + esc(o.waiter_name) : ""}</p>
-    <div class="card"><h2>Items</h2>
+    <div class="card"><h2>Bill</h2>
+      <div class="bill-step"><div class="bill-step-head"><span class="bill-num">1</span><b>Items</b></div>
       ${o.items.map(i => `<div class="menu-item"><span>${i.qty}× <b>${esc(i.name)}</b>
         ${i.note ? `<span class="small muted">(${esc(i.note)})</span>` : ""}</span>
         ${i.price !== undefined ? `<span>${inr(i.price * i.qty)}</span>` : ""}</div>`).join("")}
-      ${o.total !== undefined ? `
-        <div class="menu-item"><span class="muted">Subtotal</span><span>${inr(o.subtotal)}</span></div>
-        <div class="menu-item"><span class="muted">GST (${o.gst_percent}%)</span><span>${inr(o.gst)}</span></div>
-        ${o.discount ? `<div class="menu-item" style="background:rgba(46,160,67,.14);border-radius:8px;padding:.45rem .6rem">
-          <b style="color:var(--ok)">🎉 You saved ${inr(o.discount)} (${o.discount_percent}% discount)</b>
-          <b style="color:var(--ok)">−${inr(o.discount)}</b></div>` : ""}
-        <div class="menu-item"><b>Total payable</b><b>${inr(o.total)}</b></div>
-        <div class="menu-item"><span class="muted">Paid</span><span>${inr(o.paid)}</span></div>
-        <div class="menu-item"><b>Balance due</b><b style="color:${o.balance > 0 ? "var(--bad)" : "var(--ok)"}">${inr(o.balance)}</b></div>` : ""}
+      ${o.total !== undefined ? `<div class="menu-item"><span class="muted">Subtotal</span><b>${inr(o.subtotal)}</b></div></div>
+      <div class="bill-step"><div class="bill-step-head"><span class="bill-num">2</span><b>Discount</b></div>
+      ${o.discount ? `<div class="bill-saved"><b>🎉 You saved ${inr(o.discount)} (${o.discount_percent}%)</b><b>−${inr(o.discount)}</b></div>`
+        : `<div class="menu-item"><span class="muted">No discount</span><span>${inr(0)}</span></div>`}</div>
+      <div class="bill-step"><div class="bill-step-head"><span class="bill-num">3</span><b>GST (${o.gst_percent}%)</b></div>
+      <div class="menu-item"><span class="muted">Tax added</span><span>+${inr(o.gst)}</span></div></div>
+      <div class="bill-step bill-total"><div class="bill-step-head"><span class="bill-num">4</span><b>Total payable</b></div>
+      <div class="bill-total-amt">${inr(o.total)}</div></div>
+      <div class="bill-step"><div class="bill-step-head"><span class="bill-num">5</span><b>Paid / Balance</b></div>
+      <div class="menu-item"><span class="muted">Already paid</span><span>${inr(o.paid)}</span></div>
+      <div class="menu-item"><b>Balance to pay</b><b style="font-size:1.25rem;color:${o.balance > 0 ? "var(--bad)" : "var(--ok)"}">${o.balance > 0 ? inr(o.balance) : "Paid ✓"}</b></div></div>` : "</div>"}
     </div>
     ${o.status === "pending_confirmation" ? `<div class="card" style="border-color:var(--warn)">
       <h2>Pending confirmation</h2>
@@ -756,31 +794,42 @@ async function orderDetail(oid) {
       ` : ""}
     </div>
     ${canBill && !["paid","cancelled","pending_confirmation","rejected","no_show"].includes(o.status) ? `
-    <div class="card bill-panel" style="margin-top:1rem"><h2>Billing & Payment</h2>
-      <div class="row">
-        <div style="flex:1;min-width:150px"><label>Discount %</label>
-          <input id="bill-discount" type="number" min="0" max="100" value="${o.discount_percent}"></div>
-        <button class="btn secondary" style="margin-top:1.2rem" onclick="applyDiscount(${o.id})">Apply discount</button>
+    <div class="card bill-panel" style="margin-top:1rem"><h2>Take payment</h2>
+      <div class="bill-step"><div class="bill-step-head"><span class="bill-num">6</span><b>How is customer paying?</b></div>
+      <div class="pay-methods">
+        <button type="button" class="pay-method" data-m="cash" onclick="setPayMethod('cash',${o.balance})">💵<span>Cash</span></button>
+        <button type="button" class="pay-method" data-m="upi" onclick="setPayMethod('upi',${o.balance})">📱<span>UPI QR</span></button>
+        <button type="button" class="pay-method" data-m="card" onclick="setPayMethod('card',${o.balance})">💳<span>Card</span></button>
       </div>
-      <div class="row">
-        <button class="btn" onclick="sendToDisplay(${o.id})">Send QR to customer display</button>
-        <button class="btn secondary" onclick="showQrModal(${o.id})">Show QR here</button>
-        <button class="btn ghost" onclick="printBill(${o.id})">Print bill</button>
+      <input type="hidden" id="pay-method" value="cash">
+      <div id="upi-actions" style="display:none">
+        <div class="row">
+          <button class="btn" onclick="sendToDisplay(${o.id})">Send QR to customer display</button>
+          <button class="btn secondary" onclick="showQrModal(${o.id})">Show QR here</button>
+        </div>
+        <p class="small muted">Customer scans, exact amount shows on their phone. After money reaches your UPI, tap the green button below.</p>
       </div>
+      <label>Amount to collect (₹)</label>
+      <input id="pay-amount" type="number" step="0.01" value="${o.balance}" oninput="calcChange(${o.balance})">
+      <div id="cash-box">
+        <label>Cash received from customer (₹)</label>
+        <input id="cash-received" type="number" step="0.01" placeholder="e.g. 500" oninput="calcChange(${o.balance})">
+        <div class="bill-change" id="change-box">Change to return: <b>—</b></div>
+      </div>
+      <button class="btn ok block bill-pay-btn" onclick="recordPayment(${o.id})">✓ Payment received — ${inr(o.balance)}</button>
       <div id="bill-msg"></div>
-      <h3>Record payment</h3>
-      <div class="row">
-        <div style="flex:1;min-width:140px"><label>Amount</label>
-          <input id="pay-amount" type="number" step="0.01" value="${o.balance}"></div>
-        <div style="flex:1;min-width:140px"><label>Method</label>
-          <select id="pay-method"><option value="upi">UPI / QR</option>
-          <option value="cash">Cash</option><option value="card">Card</option></select></div>
-        <button class="btn ok" style="margin-top:1.2rem" onclick="recordPayment(${o.id})">✓ Payment received</button>
       </div>
-      <p class="small muted">Customer scans the QR, exact amount shows on their phone.
-        After money reaches your UPI, tap “Payment received”.</p>
+      <details class="bill-more"><summary>Discount / Print bill</summary>
+        <div class="row" style="margin-top:.7rem">
+          <div style="flex:1;min-width:150px"><label>Discount %</label>
+            <input id="bill-discount" type="number" min="0" max="100" value="${o.discount_percent}"></div>
+          <button class="btn secondary" style="margin-top:1.2rem" onclick="applyDiscount(${o.id})">Apply discount</button>
+          <button class="btn ghost" style="margin-top:1.2rem" onclick="printBill(${o.id})">Print bill</button>
+        </div>
+      </details>
     </div>` : ""}
     <div id="print-area"></div>`;
+    if (canBill && o.balance > 0) setPayMethod("cash", o.balance);
   } catch (e) { el.innerHTML = errBox(e); }
 }
 async function confirmOrder(oid) {
@@ -860,6 +909,22 @@ async function showQrModal(oid) {
       <p class="muted">Paying to <b>${esc(d.payee_name || S.restaurant.name)}</b> · ${esc(d.upi_id || "")}<br>Amount is prefilled in customer's UPI app</p>
       <button class="btn" onclick="closeModal()">Done</button></div>`);
   } catch (e) { toast(e.message); }
+}
+function setPayMethod(m, balance) {
+  const f = $("#pay-method"); if (f) f.value = m;
+  document.querySelectorAll(".pay-method").forEach(b => b.classList.toggle("sel", b.dataset.m === m));
+  const upi = $("#upi-actions"); if (upi) upi.style.display = m === "upi" ? "" : "none";
+  const cash = $("#cash-box"); if (cash) cash.style.display = m === "cash" ? "" : "none";
+  calcChange(balance);
+}
+function calcChange(balance) {
+  const box = $("#change-box"); if (!box) return;
+  const recv = Number(($("#cash-received") || {}).value || 0);
+  const amt = Number(($("#pay-amount") || {}).value || balance);
+  if (!recv) { box.innerHTML = "Change to return: <b>—</b>"; return; }
+  const ch = recv - amt;
+  box.innerHTML = ch >= 0 ? `Change to return: <b>${inr(ch)}</b>`
+    : `<span style="color:var(--bad)">Still short by <b>${inr(-ch)}</b></span>`;
 }
 async function recordPayment(oid) {
   try {
@@ -1016,15 +1081,22 @@ async function scrStaff(el) {
   const isAdmin = S.staff.role === "Admin";
   el.innerHTML = `<div class="spread"><h1>Staff</h1>
     ${isAdmin ? `<button class="btn small" onclick="staffModal()">Add staff</button>` : ""}</div>
-    ${list.map(s => `<div class="card"><div class="spread">
-      <div class="row"><div class="staff-tile" style="border:0;padding:0;cursor:default">
-        <div class="avatar" style="width:44px;height:44px;margin:0">${initials(s.name)}</div></div>
-        <div><b>${esc(s.name)}</b>${s.active ? "" : ' <span class="badge bad">inactive</span>'}
-        <div class="small muted">${esc(s.role)} · ${esc(s.shift)} shift</div></div></div>
-      ${isAdmin && s.active ? `<div class="row">
-        <button class="btn ghost small" onclick="staffModalById(${s.id})">Edit / Reset PIN</button>
-        <button class="btn ghost small" onclick="removeStaff(${s.id})">Remove</button></div>` : ""}
-    </div></div>`).join("")}`;
+    <p class="muted" style="margin:-.4rem 0 1.1rem">${list.filter(s => s.active).length} active members, grouped by role.</p>
+    ${staffByRole(list).map(([role, members]) => `
+    <section class="staff-group">
+      <div class="staff-group-head"><span>${esc(role)}</span><span class="staff-count">${members.length}</span></div>
+      <div class="card staff-card">
+      ${members.map(s => `<div class="staff-row staff-row-static ${s.active ? "" : "is-inactive"}">
+        <span class="avatar staff-avatar">${initials(s.name)}</span>
+        <span class="staff-row-main"><b>${esc(s.name)}</b>
+          <span class="small muted">${esc(s.role)} · ${esc(s.shift)} shift</span></span>
+        <span class="badge ${s.active ? "ok" : "bad"}">${s.active ? "Active" : "Inactive"}</span>
+        ${isAdmin && s.active ? `<span class="staff-actions">
+          <button class="btn ghost small" onclick="staffModalById(${s.id})">Edit / Reset PIN</button>
+          <button class="btn ghost small" onclick="removeStaff(${s.id})">Remove</button></span>` : ""}
+      </div>`).join("")}
+      </div>
+    </section>`).join("")}`;
 }
 let staffEditCache = [];
 function staffModalById(id) { staffModal(staffEditCache.find(x => x.id === id) || null); }
