@@ -348,9 +348,6 @@ def seed():
         for i in range(1, 13):
             c.execute("INSERT INTO tables_(restaurant_id,name,seats) VALUES(?,?,?)",
                       (rid, f"T{i}", 2 if i <= 4 else 4 if i <= 10 else 6))
-    c.commit(); c.close()
-
-
 
     # one-time default menu update (reasonable prices, milkshakes, no water bottle)
     if not one(c.execute("SELECT value FROM app_meta WHERE key='menu_v2'")):
@@ -363,6 +360,9 @@ def seed():
                     c.execute("INSERT INTO menu_items(restaurant_id,name,category,price,veg) VALUES(?,?,?,?,?)", (r["id"],name,cat,price,veg))
             c.execute("DELETE FROM menu_items WHERE restaurant_id=? AND lower(name) LIKE '%water bottle%'", (r["id"],))
         c.execute("INSERT INTO app_meta(key,value) VALUES('menu_v2','1') ON CONFLICT(key) DO UPDATE SET value='1'")
+
+    c.commit(); c.close()
+
 
 # ---------- monthly auto-cleanup ----------
 # Keeps the database small: once a day (and on startup) delete finished
