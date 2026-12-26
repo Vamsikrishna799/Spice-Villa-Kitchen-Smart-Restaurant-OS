@@ -158,6 +158,16 @@ staff). Immediately change all temporary logins/PINs (table above), set the
 restaurant location and UPI ID inside the app, and generate the Owner
 recovery code. Then anyone can use it straight away.
 
+**Permanent cloud database (free, recommended)**: like Atoms' cloud DB, data
+can live permanently outside the free host. Create a free Turso account
+(turso.tech — no card), create one database, then in Render → service →
+Environment set `DATABASE_URL=libsql://<your-db>.turso.io` and
+`DATABASE_AUTH_TOKEN=<token from Turso>`. Redeploy: the app syncs its SQLite
+data to Turso cloud on every save (`/api/health` shows `"db":"cloud"`), so
+redeploys/restarts no longer reset orders, payments or settings. Existing
+data: download a full backup first, then Restore it once after switching.
+Keep downloading backups anyway — free tiers can change.
+
 **Backup (important on free hosting)**: free hosting has no permanent disk,
 so an update/restart can reset all data. In the app, Admin → **Settings →
 Full backup & restore → Download full backup** saves one JSON file with menu,

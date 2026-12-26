@@ -105,6 +105,13 @@ function api(path, opts = {}, token) {
   if (method === "GET") {  // dedupe identical concurrent reads (polling + screen)
     const key = path + "|" + (token || (S && S.token) || "");
     const ck = _cacheKey(path, token);
+    if (opts.fresh) {  // correctness-critical (table Occupied/Free): never paint stale
+      if (ck) _dataCache.delete(ck);
+      const p = apiInner(path, opts, token).then(d => { _cacheStore(ck, d); return d; })
+        .finally(() => { if (_inflightGets.get(key) === p) _inflightGets.delete(key); });
+      _inflightGets.set(key, p);
+      return p;
+    }
     const hit = ck ? _dataCache.get(ck) : null;
     if (hit) {
       if (Date.now() - hit.at > 3000 && !_inflightGets.has(key)) {
@@ -124,7 +131,15 @@ function api(path, opts = {}, token) {
     _inflightGets.set(key, p);
     return p;
   }
-  return apiInner(path, opts, token).then(d => { _cacheMarkStale(); return d; });
+  return apiInner(path, opts, token).then(d => {
+    _cacheMarkStale();
+    // Table Occupied/Free and order lists must be right immediately after a
+    // write — drop those entries so the next read is fresh, not stale-painted.
+    [..._dataCache.keys()].forEach(k => {
+      if (k.includes("|/api/tables") || k.includes("|/api/orders")) _dataCache.delete(k);
+    });
+    return d;
+  });
 }
 async function apiInner(path, opts = {}, token) {
   const headers = {"Content-Type": "application/json"};
@@ -184,6 +199,7 @@ async function apiInner(path, opts = {}, token) {
   throw lastErr || new Error("Connection problem. Try again.");
 }
 const GET = p => api(p);
+const GET_FRESH = p => api(p, {fresh: true});
 const POST = (p, body) => api(p, {method: "POST", body});
 const PUT = (p, body) => api(p, {method: "PUT", body});
 const DEL = p => api(p, {method: "DELETE"});
@@ -933,7 +949,7 @@ async function scrNewOrder(el) {
   cartDraftKey = "sv_cart_draft";
   const draft = restoreCart();
   const [menu, tables, waiters] = await Promise.all([
-    GET("/api/menu"), GET("/api/tables"),
+    GET("/api/menu"), GET_FRESH("/api/tables"),
     ["Admin","Manager","Cashier"].includes(S.staff.role) ? GET("/api/waiters") : Promise.resolve([])]);
   menuCache = menu;
   el.innerHTML = `<h1>New Order</h1><div class="card">
@@ -951,8 +967,9 @@ async function scrNewOrder(el) {
     </div>
     <div id="no-table-wrap"><label>Table</label>
       <select id="no-table"><option value="">— Select table —</option>
-      ${tables.filter(t => t.active !== 0).map(t => `<option value="${t.id}">${esc(t.name)} (${t.seats} seats)${t.status === "occupied" ? " · occupied" : ""}</option>`).join("")}
-      </select></div>
+      ${tables.filter(t => t.active !== 0).map(t => `<option value="${t.id}">${esc(t.name)} (${t.seats} seats)${t.order ? ` · OCCUPIED (${esc(t.order.code)}) — items go to same bill` : " · free"}</option>`).join("")}
+      </select>
+      <p class="small muted">Ordering on an occupied table adds items to its existing bill — no separate bill.</p></div>
     ${waiters.length ? `<label>Assign waiter</label><select id="no-waiter">
       <option value="">— Unassigned —</option>
       ${waiters.map(w => `<option value="${w.id}">${esc(w.name)} (${esc(w.shift)})</option>`).join("")}</select>` : ""}
@@ -1009,7 +1026,9 @@ async function submitOrder() {
           waiter_id: $("#no-waiter") && $("#no-waiter").value ? Number($("#no-waiter").value) : null,
           customer_name: $("#no-name").value, phone, items});
     clearCartDraft(); cart = {};
-    toast(`Order ${o.code} sent to kitchen ✓`);
+    toast(o.added_to_existing
+      ? `Added to ${o.code} — same bill ✓`
+      : `Order ${o.code} sent to kitchen ✓`);
     orderDetail(o.id);
   } catch (e) { toast(e.message); btn.disabled = false; noTypeChange(); }
 }
@@ -1288,7 +1307,7 @@ async function ticketStatus(tid, status) {
 /* ---- tables ---- */
 let tableEditCache = [];
 async function scrTables(el) {
-  const tables = await GET("/api/tables");
+  const tables = await GET_FRESH("/api/tables");
   tableEditCache = tables;
   const canEdit = ["Admin", "Manager"].includes(S.staff.role);
   const active = tables.filter(t => t.active !== 0);

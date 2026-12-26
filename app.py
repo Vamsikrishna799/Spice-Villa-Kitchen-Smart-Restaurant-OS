@@ -115,7 +115,59 @@ def validate_phone(raw, required=True):
     return d
 
 # ---------- helpers ----------
+# Permanent cloud database (optional, free): set DATABASE_URL to a Turso
+# libsql:// URL + DATABASE_AUTH_TOKEN and data lives in Turso cloud SQLite
+# (same SQL dialect, embedded replica synced on every commit), surviving
+# Render free redeploys/restarts. Unset = local SQLite file, as before.
+DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
+DATABASE_AUTH_TOKEN = (os.environ.get("DATABASE_AUTH_TOKEN")
+                       or os.environ.get("TURSO_AUTH_TOKEN", "")).strip()
+CLOUD_DB = DATABASE_URL.startswith(("libsql://", "https://"))
+
+class _Row(dict):
+    """dict row that also supports r[0] indexing like sqlite3.Row."""
+    def __getitem__(self, k):
+        return list(self.values())[k] if isinstance(k, int) else super().__getitem__(k)
+
+class _Cursor:
+    def __init__(self, cur): self._cur = cur
+    @property
+    def lastrowid(self): return self._cur.lastrowid
+    @property
+    def rowcount(self): return self._cur.rowcount
+    @property
+    def description(self): return self._cur.description
+    def _wrap(self, row):
+        if row is None: return None
+        cols = [d[0] for d in self._cur.description]
+        return _Row(zip(cols, row))
+    def fetchone(self): return self._wrap(self._cur.fetchone())
+    def fetchall(self): return [self._wrap(r) for r in self._cur.fetchall()]
+
+class _CloudConn:
+    """libsql embedded-replica connection with sqlite3.Row-style access.
+    Writes go to the local replica and sync to Turso on commit, so data
+    is permanent in the cloud even though the host disk is ephemeral."""
+    def __init__(self):
+        import libsql
+        self._c = libsql.connect(DB, sync_url=DATABASE_URL,
+                                 auth_token=DATABASE_AUTH_TOKEN)
+        self._c.sync()
+    def execute(self, sql, params=()):
+        return _Cursor(self._c.execute(sql, params))
+    def executescript(self, sql):
+        return _Cursor(self._c.executescript(sql))
+    def commit(self):
+        self._c.commit(); self._c.sync()
+    def rollback(self): self._c.rollback()
+    def close(self): self._c.close()
+
 def db():
+    if CLOUD_DB:
+        c = _CloudConn()
+        c.execute("PRAGMA foreign_keys=ON")
+        c.execute("PRAGMA busy_timeout=30000")
+        return c
     c = sqlite3.connect(DB, timeout=30); c.row_factory = sqlite3.Row
     c.execute("PRAGMA foreign_keys=ON")
     c.execute("PRAGMA journal_mode=WAL")
@@ -493,6 +545,26 @@ def get_order(c, rid, oid):
     if not o: raise HTTPException(404, "Order not found")
     return o
 
+ACTIVE_ORDER_SQL = "status NOT IN ('paid','cancelled','rejected','no_show')"
+
+def active_table_order(c, rid, table_id):
+    """The one live dine-in order on a table, if any. A table must never
+    carry two separate bills: a second order on an occupied table adds
+    its items to this order instead (add-on ticket, one bill)."""
+    return one(c.execute(
+        f"SELECT * FROM orders WHERE restaurant_id=? AND table_id=? AND type='dinein' "
+        f"AND {ACTIVE_ORDER_SQL} ORDER BY id", (rid, table_id)))
+
+def sync_table_status(c, rid, table_id):
+    """Table status follows its live order, never the other way round —
+    so Occupied shows immediately after the first order and Free only
+    once no active order remains on the table."""
+    if not table_id: return
+    o = active_table_order(c, rid, table_id)
+    status = ("billed" if o and o["status"] == "billed" else "occupied") if o else "free"
+    c.execute("UPDATE tables_ SET status=? WHERE id=? AND restaurant_id=?",
+              (status, table_id, rid))
+
 def add_items(c, rid, order, items, actor, defer_kitchen=False):
     if not items: raise HTTPException(400, "Add at least one item")
     if len(items) > 100: raise HTTPException(400, "Too many items in one order")
@@ -522,7 +594,7 @@ def create_order(c, rid, type_, table_id, waiter_id, name, phone, address, items
                      clean(phone, 20), clean(address, 300), status, now()))
     oid = cur.lastrowid
     if table_id:
-        c.execute("UPDATE tables_ SET status='occupied' WHERE id=? AND restaurant_id=?", (table_id, rid))
+        sync_table_status(c, rid, table_id)
     o = get_order(c, rid, oid)
     add_items(c, rid, o, items, actor, defer_kitchen=defer_kitchen)
     audit(c, rid, actor, f"Order {code} created ({type_})" + (" — pending confirmation" if defer_kitchen else ""))
@@ -736,7 +808,11 @@ def dashboard(req: Request):
     d["active_orders"] = c.execute("SELECT COUNT(*) FROM orders WHERE restaurant_id=? AND status NOT IN ('paid','cancelled','rejected','no_show')", (rid,)).fetchone()[0]
     d["pending_confirmation"] = c.execute("SELECT COUNT(*) FROM orders WHERE restaurant_id=? AND status='pending_confirmation'", (rid,)).fetchone()[0]
     d["kitchen_pending"] = c.execute("SELECT COUNT(*) FROM kitchen_tickets WHERE restaurant_id=? AND status IN ('pending','preparing')", (rid,)).fetchone()[0]
-    d["tables_free"] = c.execute("SELECT COUNT(*) FROM tables_ WHERE restaurant_id=? AND status='free' AND COALESCE(active,1)=1", (rid,)).fetchone()[0]
+    d["tables_free"] = c.execute(
+        "SELECT COUNT(*) FROM tables_ t WHERE t.restaurant_id=? AND COALESCE(t.active,1)=1 "
+        "AND NOT EXISTS (SELECT 1 FROM orders o WHERE o.restaurant_id=t.restaurant_id "
+        "AND o.table_id=t.id AND o.type='dinein' "
+        "AND o.status NOT IN ('paid','cancelled','rejected','no_show'))", (rid,)).fetchone()[0]
     d["today_reservations"] = c.execute("SELECT COUNT(*) FROM reservations WHERE restaurant_id=? AND rdate=? AND status='booked'", (rid, today())).fetchone()[0]
     r = one(c.execute("SELECT online_on FROM restaurants WHERE id=?", (rid,))); d["online_on"] = r["online_on"]
     if role in AMOUNT_ROLES:
@@ -815,6 +891,12 @@ def get_tables(req: Request):
         o = one(c.execute("SELECT id,code,status,waiter_id FROM orders WHERE restaurant_id=? AND table_id=? "
                           "AND status NOT IN ('paid','cancelled','rejected','no_show') ORDER BY id DESC", (s["rid"], t["id"])))
         t["order"] = o
+        # Status is derived from the live order so it can never disagree:
+        # active order -> Occupied immediately, none -> Free.
+        if o:
+            t["status"] = "billed" if o["status"] == "billed" else "occupied"
+        elif t["status"] in ("occupied", "billed"):
+            t["status"] = "free"
     c.close(); return out
 
 def _table_values(c, rid, body, exclude_id=None):
@@ -879,6 +961,9 @@ def restore_table(tid: int, req: Request):
 @app.post("/api/tables/{tid}/free")
 def free_table(tid: int, req: Request):
     s = staff_auth(req); require(s, "Admin", "Manager", "Cashier", "Waiter"); c = s["_c"]
+    o = active_table_order(c, s["rid"], tid)
+    if o:
+        c.close(); raise HTTPException(409, f"Table is occupied by order {o['code']} — finish or cancel that order first")
     c.execute("UPDATE tables_ SET status='free' WHERE id=? AND restaurant_id=? AND COALESCE(active,1)=1", (tid, s["rid"]))
     c.commit(); c.close(); return {"ok": True}
 
@@ -899,10 +984,40 @@ def new_order(body: OrderIn, req: Request):
     s = staff_auth(req); require(s, "Admin", "Manager", "Cashier", "Waiter"); c = s["_c"]
     waiter_id = body.waiter_id
     if s["staff"]["role"] == "Waiter": waiter_id = s["staff"]["id"]
-    if body.table_id and not one(c.execute("SELECT id FROM tables_ WHERE id=? AND restaurant_id=? AND COALESCE(active,1)=1", (body.table_id, s["rid"]))):
-        c.close(); raise HTTPException(400, "Table not found")
+    tbl = None
+    if body.table_id:
+        tbl = one(c.execute("SELECT id,name FROM tables_ WHERE id=? AND restaurant_id=? AND COALESCE(active,1)=1", (body.table_id, s["rid"])))
+        if not tbl:
+            c.close(); raise HTTPException(400, "Table not found")
     try:
         phone = validate_phone(body.phone, required=False)
+        # One active dine-in order per table: ordering again on an occupied
+        # table adds the items to the existing order (add-on kitchen ticket,
+        # one bill) instead of opening a second separate bill.
+        existing = active_table_order(c, s["rid"], body.table_id) \
+            if body.type == "dinein" and body.table_id else None
+        if existing:
+            if s["staff"]["role"] == "Waiter" and existing["waiter_id"] not in (None, s["staff"]["id"]):
+                raise HTTPException(409, f"Table {tbl['name']} is occupied by order {existing['code']} "
+                                         "assigned to another waiter")
+            tid = add_items(c, s["rid"], existing, body.items, s["staff"]["name"])
+            if existing["status"] in ("ready", "served", "billed"):
+                c.execute("UPDATE orders SET status='preparing' WHERE id=?", (existing["id"],))
+            if waiter_id and not existing["waiter_id"]:
+                c.execute("UPDATE orders SET waiter_id=? WHERE id=?", (waiter_id, existing["id"]))
+            if body.customer_name and not existing["customer_name"]:
+                c.execute("UPDATE orders SET customer_name=? WHERE id=?",
+                          (clean(body.customer_name, 80), existing["id"]))
+            if phone and not existing["phone"]:
+                c.execute("UPDATE orders SET phone=? WHERE id=?", (phone, existing["id"]))
+            sync_table_status(c, s["rid"], body.table_id)
+            audit(c, s["rid"], s["staff"]["name"],
+                  f"Items added to {existing['code']} on occupied Table {tbl['name']} (one bill)")
+            d = order_dict(c, get_order(c, s["rid"], existing["id"]), s["staff"]["role"], detail=True)
+            d["added_to_existing"] = True; d["new_ticket_id"] = tid
+            d["message"] = (f"Table {tbl['name']} already has order {existing['code']} — "
+                            "items added to the same bill")
+            c.commit(); c.close(); return d
         o = create_order(c, s["rid"], body.type, body.table_id, waiter_id,
                          body.customer_name, phone, body.address, body.items, s["staff"]["name"])
     except HTTPException:
@@ -984,7 +1099,7 @@ def order_status(oid: int, body: StatusIn, req: Request):
         c.close(); raise HTTPException(403, "This order is assigned to another waiter")
     c.execute("UPDATE orders SET status=? WHERE id=?", (body.status, oid))
     if body.status == "cancelled" and o["table_id"]:
-        c.execute("UPDATE tables_ SET status='free' WHERE id=?", (o["table_id"],))
+        sync_table_status(c, s["rid"], o["table_id"])
     audit(c, s["rid"], s["staff"]["name"], f"{o['code']} -> {body.status}")
     c.commit(); c.close(); return {"ok": True}
 
@@ -1037,7 +1152,7 @@ def no_show_order(oid: int, req: Request):
     c.execute("UPDATE orders SET status='no_show' WHERE id=?", (oid,))
     c.execute("UPDATE kitchen_tickets SET status='done' WHERE order_id=? AND status!='done'", (oid,))
     if o["table_id"]:
-        c.execute("UPDATE tables_ SET status='free' WHERE id=?", (o["table_id"],))
+        sync_table_status(c, s["rid"], o["table_id"])
     phone = re.sub(r"\D", "", str(o.get("phone") or ""))[-10:]
     blocked = False; count = 0
     if len(phone) == 10:
@@ -1126,7 +1241,7 @@ def pay_order(oid: int, body: PayIn, req: Request):
     d2 = order_dict(c, o, s["staff"]["role"])
     if d2["balance"] <= 0.01:
         c.execute("UPDATE orders SET status='paid' WHERE id=?", (oid,))
-        if o["table_id"]: c.execute("UPDATE tables_ SET status='free' WHERE id=?", (o["table_id"],))
+        if o["table_id"]: sync_table_status(c, s["rid"], o["table_id"])
         c.execute("DELETE FROM display_state WHERE restaurant_id=? AND order_id=?", (s["rid"], oid))
     audit(c, s["rid"], s["staff"]["name"], f"Payment ₹{body.amount} ({body.method}) for {o['code']}")
     c.commit(); c.close(); return d2
@@ -2195,7 +2310,8 @@ def qr_png(data: str):
 def health():
     try:
         c = db(); c.execute("SELECT 1").fetchone(); c.close()
-        return {"ok": True, "time": now(), "time_ist": now_ist().isoformat(timespec="seconds")}
+        return {"ok": True, "db": "cloud" if CLOUD_DB else "local",
+                "time": now(), "time_ist": now_ist().isoformat(timespec="seconds")}
     except Exception:
         return JSONResponse({"ok": False}, status_code=503)
 

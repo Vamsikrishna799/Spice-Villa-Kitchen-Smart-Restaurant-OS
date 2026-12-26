@@ -120,6 +120,45 @@ check("display cleared after payment", disp.get("amount") is None)
 s, tables = call("GET", "/api/tables", token=admin)
 check("table freed after payment", tables[0]["status"] == "free")
 
+print("== same table twice = one bill, occupied immediately ==")
+t5 = tables[4]
+s, oa = call("POST", "/api/orders", {"type": "dinein", "table_id": t5["id"],
+    "items": [{"menu_item_id": biryani["id"], "qty": 1}]}, token=cashier)
+check("first order on table created", s == 200 and not oa.get("added_to_existing"), str(oa)[:200])
+s, tbls = call("GET", "/api/tables", token=admin)
+row = next(t for t in tbls if t["id"] == t5["id"])
+check("table Occupied immediately after first order",
+      row["status"] == "occupied" and row["order"]["id"] == oa["id"], str(row))
+s, ob = call("POST", "/api/orders", {"type": "dinein", "table_id": t5["id"],
+    "items": [{"menu_item_id": paneer["id"], "qty": 1}]}, token=cashier)
+check("second order same table adds to existing bill (no separate bill)",
+      s == 200 and ob["id"] == oa["id"] and ob["code"] == oa["code"]
+      and ob.get("added_to_existing") and ob.get("new_ticket_id"), str(ob)[:300])
+check("one bill has both items + combined total",
+      len(ob["items"]) == 2 and abs(ob["total"] - (460 + 320) * 1.05) < 0.01, str(ob.get("total")))
+s, orders_all = call("GET", "/api/orders", token=admin)
+check("only one active order on the table",
+      len([x for x in orders_all if x.get("table_id") == t5["id"]
+           and x["status"] not in ("paid", "cancelled", "rejected", "no_show")]) == 1)
+s, tix = call("GET", "/api/kitchen", token=kitchen)
+check("add-on ticket sent to kitchen", any(t["id"] == ob["new_ticket_id"] for t in tix))
+s, d = call("POST", f"/api/tables/{t5['id']}/free", {}, token=cashier)
+check("cannot free an occupied table", s == 409, str(d))
+s, d = call("POST", f"/api/orders/{oa['id']}/pay",
+            {"amount": ob["total"], "method": "cash"}, token=cashier)
+check("combined bill paid in full", s == 200 and abs(d["balance"]) < 0.01, str(d)[:200])
+s, tbls = call("GET", "/api/tables", token=admin)
+row = next(t for t in tbls if t["id"] == t5["id"])
+check("table Free after combined bill paid", row["status"] == "free" and not row["order"], str(row))
+s, oc = call("POST", "/api/orders", {"type": "dinein", "table_id": t5["id"],
+    "items": [{"menu_item_id": paneer["id"], "qty": 1}]}, token=cashier)
+check("new order after payment is a fresh bill",
+      s == 200 and oc["id"] != oa["id"] and not oc.get("added_to_existing"), str(oc)[:200])
+call("POST", f"/api/orders/{oc['id']}/status", {"status": "cancelled"}, token=cashier)
+s, tbls = call("GET", "/api/tables", token=admin)
+row = next(t for t in tbls if t["id"] == t5["id"])
+check("table Free after cancel", row["status"] == "free" and not row["order"], str(row))
+
 print("== online orders toggle ==")
 s, pub = call("GET", "/api/public/SPICE")
 check("public page shows location+menu", pub["restaurant"]["location"] == "Main Road, Ongole" and len(pub["menu"]) == 23)
@@ -364,8 +403,8 @@ check("30-day payment history works", s == 200 and ph30["summary"]["count"] >= 3
       and ph30["from"] == from30, str(ph30.get("summary")))
 req = urllib.request.Request(BASE + f"/api/payments/export.csv?date_from={from30}",
                              headers={"Authorization": "Bearer " + cashier})
-with urllib.request.urlopen(req) as r: csv30 = r.read().decode()
-check("30-day CSV export works", "Summary" in csv30 and "9812345678" not in csv30)
+with urllib.request.urlopen(req) as r: csv31 = r.read().decode()
+check("30-day CSV export works", "Summary" in csv31 and "9812345678" not in csv31)
 # 60-day storage: payment 59 days old included, 61 days old outside preset but kept permanently
 import os as _os, sqlite3 as _sq
 _db = _os.environ.get("SPICE_TEST_DB", "/tmp/test.db")
@@ -783,19 +822,19 @@ check("merge audit-logged", any("Backup merged" in a["action"] for a in aud), st
 print("== service worker auto-update / cache-busting ==")
 import urllib.request as _u
 _idx = _u.urlopen(BASE + "/").read().decode()
-check("index references versioned assets", "/static/app.js?v=v30" in _idx and "/static/style.css?v=v30" in _idx)
+check("index references versioned assets", "/static/app.js?v=v31" in _idx and "/static/style.css?v=v31" in _idx)
 check("index reloads once on SW controllerchange", "controllerchange" in _idx and "sv-sw-reloaded" in _idx)
-_sw = _u.urlopen(BASE + "/sw.js?v=v30")
+_sw = _u.urlopen(BASE + "/sw.js?v=v31")
 _swt = _sw.read().decode()
-check("sw is v30 with skipWaiting+claim+forced tab reload",
-      'VERSION = "v30"' in _swt and "skipWaiting" in _swt and "clients.claim" in _swt and "navigate" in _swt)
+check("sw is v31 with skipWaiting+claim+forced tab reload",
+      'VERSION = "v31"' in _swt and "skipWaiting" in _swt and "clients.claim" in _swt and "navigate" in _swt)
 check("sw served no-store", "no-store" in (_sw.headers.get("Cache-Control") or ""))
-_ver = _u.urlopen(BASE + "/static/app.js?v=v30")
+_ver = _u.urlopen(BASE + "/static/app.js?v=v31")
 check("versioned asset immutable", "immutable" in (_ver.headers.get("Cache-Control") or ""))
 _unver = _u.urlopen(BASE + "/static/app.js")
 check("unversioned asset revalidates", "no-cache" in (_unver.headers.get("Cache-Control") or ""))
 
-_appjs = _u.urlopen(BASE + "/static/app.js?v=v30").read().decode()
+_appjs = _u.urlopen(BASE + "/static/app.js?v=v31").read().decode()
 check("no pencil edit marks", "\u270f" not in _appjs and "table-actions" in _appjs)
 check("waking gated by session warm flag + 1.5s delay",
       "sv_server_warm" in _appjs and "markServerWarm" in _appjs and "1500" in _appjs)
@@ -821,7 +860,7 @@ check("stale-while-revalidate data cache", "_dataCache" in _appjs and "_cacheMar
 check("no loading spinner on screen revisit", "_visitedScreens" in _appjs
       and "if (!_visitedScreens.has(screen)) loading(el)" in _appjs)
 check("common screens prefetched role-wise", "prefetchScreens" in _appjs and "_prefetchedFor" in _appjs)
-_css = _u.urlopen(BASE + "/static/style.css?v=v30").read().decode()
+_css = _u.urlopen(BASE + "/static/style.css?v=v31").read().decode()
 check("cart bar subtle sticky readable count+total",
       "cart bar: subtle sticky" in _css and ".cart-amount{font-size:1.1rem" in _css
       and "cart-count" in _appjs and "has-items" in _appjs)
