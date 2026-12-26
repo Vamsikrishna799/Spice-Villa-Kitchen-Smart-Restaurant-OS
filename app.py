@@ -145,6 +145,7 @@ class _Cursor:
     def fetchone(self): return self._wrap(self._cur.fetchone())
     def fetchall(self): return [self._wrap(r) for r in self._cur.fetchall()]
 
+_LAST_SYNC = 0
 class _CloudConn:
     """libsql embedded-replica connection with sqlite3.Row-style access.
     Writes go to the local replica and sync to Turso on commit, so data
@@ -153,7 +154,10 @@ class _CloudConn:
         import libsql
         self._c = libsql.connect(DB, sync_url=DATABASE_URL,
                                  auth_token=DATABASE_AUTH_TOKEN)
-        self._c.sync()
+        global _LAST_SYNC
+        import time as _t
+        if _t.time() - _LAST_SYNC > 60:
+            _LAST_SYNC = _t.time(); self._c.sync()
     def execute(self, sql, params=()):
         return _Cursor(self._c.execute(sql, params))
     def executescript(self, sql):
