@@ -75,7 +75,7 @@ staff PINs under Staff → Edit.
    another table; **Book another table** on the booking card intentionally
    adds one more. Every screen has a Back button, including the Book page.
    **Customer access time**: Admin sets open/close time in Settings
-   (default 9:00 AM–11:00 PM IST; same open & close = 24 hours). Outside
+   (default 10:15 AM–10:00 PM IST; same open & close = 24 hours). Outside
    that window the customer order/book pages show closed with the timings,
    and orders/bookings are rejected. Admin can update it anytime.
    **Zomato/Swiggy**: automatic orders need partner registration and

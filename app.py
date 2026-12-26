@@ -22,6 +22,8 @@ if not SPICE_SECRET:
           "Set SPICE_SECRET in hosting env vars for production.", flush=True)
     SPICE_SECRET = "spice-villa-demo-fallback-secret-change-me"
 SESSION_DAYS = 30
+DEFAULT_ACCESS_OPEN = "10:15"   # 10:15 AM IST
+DEFAULT_ACCESS_CLOSE = "22:00"  # 10:00 PM IST
 Path(DB).parent.mkdir(parents=True, exist_ok=True)  # e.g. /data volume on hosting
 app = FastAPI(title="Spice Villa's Kitchen", docs_url=None, redoc_url=None, openapi_url=None)
 app.add_middleware(GZipMiddleware, minimum_size=500)  # smaller payloads on slow connections
@@ -167,7 +169,7 @@ CREATE TABLE IF NOT EXISTS owners(id INTEGER PRIMARY KEY, username TEXT UNIQUE, 
 CREATE TABLE IF NOT EXISTS restaurants(id INTEGER PRIMARY KEY, code TEXT UNIQUE, name TEXT, passcode_hash TEXT,
   location TEXT DEFAULT '', phone TEXT DEFAULT '', upi_id TEXT DEFAULT '', gst_percent REAL DEFAULT 5,
   online_on INT DEFAULT 1, active INT DEFAULT 1, created TEXT,
-  access_open TEXT DEFAULT '09:00', access_close TEXT DEFAULT '23:00');
+  access_open TEXT DEFAULT '10:15', access_close TEXT DEFAULT '22:00');
 CREATE TABLE IF NOT EXISTS staff(id INTEGER PRIMARY KEY, restaurant_id INT, name TEXT, role TEXT, shift TEXT,
   pin_hash TEXT, must_change INT DEFAULT 1, failed INT DEFAULT 0, locked_until TEXT, active INT DEFAULT 1, token_version INT DEFAULT 0);
 CREATE TABLE IF NOT EXISTS menu_items(id INTEGER PRIMARY KEY, restaurant_id INT, name TEXT, category TEXT,
@@ -198,6 +200,7 @@ CREATE TABLE IF NOT EXISTS sessions(token TEXT PRIMARY KEY, kind TEXT, owner_id 
 CREATE TABLE IF NOT EXISTS customer_flags(restaurant_id INT, phone TEXT, no_shows INT DEFAULT 0,
   blocked INT DEFAULT 0, updated TEXT, PRIMARY KEY(restaurant_id, phone));
 CREATE TABLE IF NOT EXISTS revoked_tokens(jti TEXT PRIMARY KEY, expires TEXT);
+CREATE TABLE IF NOT EXISTS app_meta(key TEXT PRIMARY KEY, value TEXT);
 CREATE INDEX IF NOT EXISTS idx_orders_r_status ON orders(restaurant_id,status);
 CREATE INDEX IF NOT EXISTS idx_orders_r_created ON orders(restaurant_id,created);
 CREATE INDEX IF NOT EXISTS idx_tickets_r_status ON kitchen_tickets(restaurant_id,status);
@@ -239,9 +242,17 @@ def seed():
         c.execute("ALTER TABLE tables_ ADD COLUMN active INT DEFAULT 1")
     rcols = [r[1] for r in c.execute("PRAGMA table_info(restaurants)")]
     if "access_open" not in rcols:
-        c.execute("ALTER TABLE restaurants ADD COLUMN access_open TEXT DEFAULT '09:00'")
+        c.execute("ALTER TABLE restaurants ADD COLUMN access_open TEXT DEFAULT '10:15'")
     if "access_close" not in rcols:
-        c.execute("ALTER TABLE restaurants ADD COLUMN access_close TEXT DEFAULT '23:00'")
+        c.execute("ALTER TABLE restaurants ADD COLUMN access_close TEXT DEFAULT '22:00'")
+    # One-time migration: restaurants still on the old 9 AM-11 PM default move
+    # to 10:15 AM-10:00 PM. Custom Admin-set hours are untouched, and the
+    # marker means an Admin can later set 9-23 again without it reverting.
+    if not c.execute("SELECT value FROM app_meta WHERE key='access_hours_default_v2'").fetchone():
+        c.execute("UPDATE restaurants SET access_open=?, access_close=? "
+                  "WHERE access_open='09:00' AND access_close='23:00'",
+                  (DEFAULT_ACCESS_OPEN, DEFAULT_ACCESS_CLOSE))
+        c.execute("INSERT INTO app_meta(key,value) VALUES('access_hours_default_v2','1')")
     ocols = [r[1] for r in c.execute("PRAGMA table_info(orders)")]
     for col, ddl in [("partner_platform", "TEXT DEFAULT ''"),
                      ("partner_order_id", "TEXT DEFAULT ''"),
@@ -363,8 +374,8 @@ def restaurant_by_code(c, code):
 
 def pub_restaurant(r):
     d = {k: r[k] for k in ("id","code","name","location","phone","gst_percent","online_on","active")}
-    d["access_open"] = r.get("access_open") or "09:00"
-    d["access_close"] = r.get("access_close") or "23:00"
+    d["access_open"] = r.get("access_open") or DEFAULT_ACCESS_OPEN
+    d["access_close"] = r.get("access_close") or DEFAULT_ACCESS_CLOSE
     d["access_open_now"] = access_open_now(r)
     d["access_hours_label"] = access_hours_label(r)
     return d
@@ -379,7 +390,7 @@ def _mins(hhmm, default):
 def access_open_now(r, at=None):
     """Customer access window (IST). Equal open/close = open 24 hours.
     Close earlier than open = overnight window (e.g. 18:00-02:00)."""
-    o = _mins(r.get("access_open"), 9 * 60); cl = _mins(r.get("access_close"), 23 * 60)
+    o = _mins(r.get("access_open"), 10 * 60 + 15); cl = _mins(r.get("access_close"), 22 * 60)
     if o == cl: return True
     t = at or now_ist(); cur = t.hour * 60 + t.minute
     return o <= cur < cl if o < cl else (cur >= o or cur < cl)
@@ -390,7 +401,7 @@ def _fmt12(hhmm):
     return f"{h12}:{m:02d} {ap}"
 
 def access_hours_label(r):
-    o = r.get("access_open") or "09:00"; cl = r.get("access_close") or "23:00"
+    o = r.get("access_open") or DEFAULT_ACCESS_OPEN; cl = r.get("access_close") or DEFAULT_ACCESS_CLOSE
     if _mins(o, 0) == _mins(cl, 1): return "Open 24 hours"
     return f"{_fmt12(o)} – {_fmt12(cl)} IST"
 
@@ -1370,8 +1381,8 @@ def put_settings(body: SettingsIn, req: Request):
         c.close(); raise HTTPException(400, "GST % must be 0-50")
     try: phone = validate_phone(body.phone, required=False)
     except HTTPException: c.close(); raise
-    ao = body.access_open if body.access_open is not None else (r.get("access_open") or "09:00")
-    ac = body.access_close if body.access_close is not None else (r.get("access_close") or "23:00")
+    ao = body.access_open if body.access_open is not None else (r.get("access_open") or DEFAULT_ACCESS_OPEN)
+    ac = body.access_close if body.access_close is not None else (r.get("access_close") or DEFAULT_ACCESS_CLOSE)
     for label, v in (("open", ao), ("close", ac)):
         if not re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", str(v)):
             c.close(); raise HTTPException(400, f"Access {label} time must be HH:MM (24-hour)")
@@ -1716,8 +1727,8 @@ async def restore_backup(req: Request):
             (clean(rest.get("name"), 80) or cur["name"], clean(rest.get("location"), 200),
              clean(rest.get("phone"), 20), clean(rest.get("upi_id"), 80), float(gst),
              1 if rest.get("online_on", cur["online_on"]) else 0,
-             rest.get("access_open") or cur.get("access_open") or "09:00",
-             rest.get("access_close") or cur.get("access_close") or "23:00", rid))
+             rest.get("access_open") or cur.get("access_open") or DEFAULT_ACCESS_OPEN,
+             rest.get("access_close") or cur.get("access_close") or DEFAULT_ACCESS_CLOSE, rid))
         counts = {"staff": len(staff), "menu_items": len(menu), "tables": len(tables),
                   "orders": len(orders), "payments": len(payments),
                   "reservations": len(reservations)}

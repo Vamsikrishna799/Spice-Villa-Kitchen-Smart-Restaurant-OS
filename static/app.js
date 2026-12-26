@@ -1548,9 +1548,9 @@ async function scrSettings(el) {
       <label>Customer access time (online orders + table bookings, IST)</label>
       <div class="row">
         <div style="flex:1"><label>Open from</label>
-          <input id="set-access-open" type="time" value="${esc(s.access_open || "09:00")}"></div>
+          <input id="set-access-open" type="time" value="${esc(s.access_open || "10:15")}"></div>
         <div style="flex:1"><label>Close at</label>
-          <input id="set-access-close" type="time" value="${esc(s.access_close || "23:00")}"></div>
+          <input id="set-access-close" type="time" value="${esc(s.access_close || "22:00")}"></div>
       </div>
       <p class="small muted">Outside this time customer pages show closed with these timings.
       Same open & close time = open 24 hours. You can update this anytime.</p>

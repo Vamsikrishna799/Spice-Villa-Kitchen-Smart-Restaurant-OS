@@ -8,8 +8,8 @@
 <link rel="manifest" href="/static/manifest.webmanifest">
 <link rel="icon" href="/static/icons/icon-192.png">
 <link rel="apple-touch-icon" href="/static/icons/icon-192.png">
-<link rel="preload" href="/static/app.js?v=v26" as="script">
-<link rel="stylesheet" href="/static/style.css?v=v26">
+<link rel="preload" href="/static/app.js?v=v27" as="script">
+<link rel="stylesheet" href="/static/style.css?v=v27">
 <style>
 /* Critical inline CSS: first paint is instant even while the free host wakes */
 body{margin:0;font-family:system-ui,-apple-system,"Segoe UI",sans-serif;background:#f4f1e6;color:#2f352c}
@@ -45,7 +45,7 @@ tick();var iv=setInterval(tick,1000);},1500);})();
 </script>
 <div id="toast"></div>
 <div id="modal-root"></div>
-<script src="/static/app.js?v=v26"></script>
+<script src="/static/app.js?v=v27"></script>
 <script>
 if ("serviceWorker" in navigator) {
   // Auto-update: when a new service worker takes control, reload once so
@@ -54,12 +54,12 @@ if ("serviceWorker" in navigator) {
   navigator.serviceWorker.addEventListener("controllerchange",()=>{
     if(refreshing) return;
     try{
-      if(sessionStorage.getItem("sv-sw-reloaded")==="v26") return;
-      sessionStorage.setItem("sv-sw-reloaded","v26");
+      if(sessionStorage.getItem("sv-sw-reloaded")==="v27") return;
+      sessionStorage.setItem("sv-sw-reloaded","v27");
     }catch(e){}
     refreshing=true; location.reload();
   });
-  navigator.serviceWorker.register("/sw.js?v=v26",{updateViaCache:"none"}).then(reg=>{
+  navigator.serviceWorker.register("/sw.js?v=v27",{updateViaCache:"none"}).then(reg=>{
     reg.update().catch(()=>{});
     // Check for a new release whenever the tab regains focus.
     document.addEventListener("visibilitychange",()=>{
