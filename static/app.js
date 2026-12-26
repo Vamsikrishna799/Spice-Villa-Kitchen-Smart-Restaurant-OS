@@ -1462,6 +1462,24 @@ async function scrSettings(el) {
       <button class="btn" style="margin-top:1rem" onclick="saveSettings()">Save settings</button>
     </div>
     ${orderLinkCard()}
+    <div class="card"><h2>Full backup &amp; restore</h2>
+      <div class="error-box"><b>Important:</b> free hosting has no permanent disk, so an
+      update/restart can reset all data (orders, payments, history). Download a full
+      backup regularly — daily is best — and keep the file safe on your phone/Drive.
+      The file has customer phone numbers, so do not share it publicly.</div>
+      <p class="small muted">Backup includes menu, tables, staff (names/roles/shifts only —
+      never PINs), orders, payments, bookings, attendance and settings.
+      Restore replaces this restaurant's current data with the backup.
+      Staff who already exist keep their current PIN; new staff from a backup
+      get temporary PIN 1234 and must change it.</p>
+      <div id="backup-err"></div>
+      <div class="row" style="gap:.6rem;flex-wrap:wrap">
+        <button class="btn" onclick="downloadBackup()">⬇ Download full backup</button>
+        <label class="btn secondary" style="cursor:pointer">⬆ Restore backup
+          <input type="file" id="backup-file" accept=".json,application/json"
+                 style="display:none" onchange="restoreBackup(this)"></label>
+      </div>
+    </div>
     <div class="card"><h2>Customer links</h2>
       <p>Online order: <a href="/order/${S.code}" target="_blank">/order/${S.code}</a><br>
       Book a table: <a href="/book/${S.code}" target="_blank">/book/${S.code}</a><br>
@@ -1481,6 +1499,46 @@ async function scrSettings(el) {
         <span>${esc(a.action)}</span><span class="small muted">${esc(a.actor)} · ${esc(fmtIST(a.created, true))}</span>
         </div>`).join("") : `<div class="empty">No activity yet</div>`}
     </div>`;
+}
+async function downloadBackup() {
+  try {
+    const r = await fetch("/api/settings/backup",
+      {headers: {Authorization: "Bearer " + S.token}});
+    if (!r.ok) throw new Error("Backup download failed. Try again.");
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(await r.blob());
+    const cd = r.headers.get("Content-Disposition") || "";
+    a.download = (cd.match(/filename="([^"]+)"/) || [])[1] || "spice-villa-backup.json";
+    a.click(); URL.revokeObjectURL(a.href);
+    toast("Full backup downloaded ✓ Keep it safe");
+  } catch (e) { toast(e.message); }
+}
+async function restoreBackup(input) {
+  const file = input.files && input.files[0]; input.value = "";
+  if (!file) return;
+  try {
+    if (file.size > 10_000_000) throw new Error("Backup file is too large (max 10 MB).");
+    let backup;
+    try { backup = JSON.parse(await file.text()); }
+    catch { throw new Error("That file is not a valid backup JSON file."); }
+    if (!backup || backup.format !== "spice-villa-backup" || !backup.data)
+      throw new Error("That file is not a Spice Villa backup. Download one from Settings first.");
+    const c = backup.counts || {};
+    const ok = confirm(
+      `Restore backup from ${backup.exported_at || "unknown date"}?\n\n` +
+      `${c.orders ?? "?"} orders · ${c.payments ?? "?"} payments · ` +
+      `${c.reservations ?? "?"} bookings · ${c.menu_items ?? "?"} menu items\n\n` +
+      `This REPLACES the current data of this restaurant. ` +
+      `Download a fresh backup first if you may need the current data.`);
+    if (!ok) return;
+    if (!confirm("Are you fully sure? Current data will be replaced by this backup.")) return;
+    const res = await POST("/api/settings/backup/restore", {confirm: true, backup});
+    if (res.token) { S.token = res.token; localStorage.setItem("sv_session", JSON.stringify(S)); }
+    const temp = (res.temporary_pin_staff || []).length
+      ? ` New staff use temporary PIN 1234: ${res.temporary_pin_staff.join(", ")}.` : "";
+    toast("Backup restored ✓" + temp);
+    appShell("settings");
+  } catch (e) { $("#backup-err").innerHTML = errBox(e); toast(e.message); }
 }
 async function unblockCustomer(phone) {
   if (!confirm(`Unblock ${phone} for online ordering?`)) return;

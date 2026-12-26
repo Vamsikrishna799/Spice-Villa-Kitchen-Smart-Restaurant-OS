@@ -158,12 +158,17 @@ staff). Immediately change all temporary logins/PINs (table above), set the
 restaurant location and UPI ID inside the app, and generate the Owner
 recovery code. Then anyone can use it straight away.
 
-**Backup**: run `./backup.sh` — it saves a timestamped copy of the whole
-database into `backups/` (keeps newest 30) and is safe while the app runs.
-Schedule it daily (e.g. cron `0 23 * * * cd /path/to/app && ./backup.sh`) and
-copy backups off the machine. **Restore**: stop the app, copy a backup file
-over `spice_villa.db`, start again. Backups are the owner's responsibility
-to schedule — the app cannot back up to a place it cannot reach.
+**Backup (important on free hosting)**: free hosting has no permanent disk,
+so an update/restart can reset all data. In the app, Admin → **Settings →
+Full backup & restore → Download full backup** saves one JSON file with menu,
+tables, staff (names/roles/shifts only — never PINs), orders, payments,
+bookings, attendance and settings. Download it regularly (daily is best) and
+keep it safe on your phone/Drive — it contains customer phone numbers, so do
+not share it publicly. **Restore** in the same Settings card replaces that
+restaurant's data with the backup (with confirmation); existing staff keep
+their current PIN, new staff from a backup get temporary PIN `1234` and must
+change it. On your own server/PC you can also run `./backup.sh` for a
+timestamped whole-database copy in `backups/` (keeps newest 30).
 
 ## Tests
 

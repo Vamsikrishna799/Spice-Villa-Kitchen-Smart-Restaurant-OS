@@ -673,5 +673,49 @@ if _test_db:
 else:
     print("  SKIP reset_owner.py (SPICE_DB not set for test process)")
 
+print("== full backup / restore ==")
+s, d = call("GET", "/api/settings/backup", token=cashier)
+check("cashier cannot download backup", s == 403)
+s, bk = call("GET", "/api/settings/backup", token=admin)
+check("admin downloads full backup", s == 200 and bk.get("format") == "spice-villa-backup"
+      and bk["counts"]["staff"] == 7 and bk["counts"]["menu_items"] >= 23
+      and bk["counts"]["orders"] > 0 and bk["counts"]["payments"] > 0, str(bk)[:200])
+_bk_json = json.dumps(bk)
+check("backup has no PIN hashes or passcode",
+      "pin_hash" not in _bk_json and "passcode_hash" not in _bk_json)
+s, d = call("POST", "/api/settings/backup/restore", {"backup": bk}, token=admin)
+check("restore without confirm rejected", s == 400)
+s, d = call("POST", "/api/settings/backup/restore",
+            {"confirm": True, "backup": {"format": "nope"}}, token=admin)
+check("invalid backup rejected", s == 400)
+s, d = call("POST", "/api/settings/backup/restore", {"confirm": True, "backup": bk}, token=cashier)
+check("cashier cannot restore backup", s == 403)
+# mutate live data ("wipe" simulation), then restore must bring backup state back
+s, d = call("POST", "/api/menu", {"name": "Backup Wipe Test Item", "category": "Test",
+            "price": 99, "veg": 1, "available": 1, "stock": 5}, token=admin)
+check("mutate: extra menu item added", s == 200, str(d))
+s, _st = call("GET", "/api/settings", token=admin)
+_orig_name = _st["name"]; _st["name"] = "Wiped Name"
+call("PUT", "/api/settings", _st, token=admin)
+s, d = call("POST", "/api/settings/backup/restore", {"confirm": True, "backup": bk}, token=admin)
+check("restore backup ok", s == 200 and d["counts"]["orders"] == bk["counts"]["orders"]
+      and d["counts"]["payments"] == bk["counts"]["payments"], str(d))
+if d.get("token"): admin = d["token"]  # restore rotates sessions; fresh Admin token returned
+s, menu_after = call("GET", "/api/menu", token=admin)
+check("restore removed post-backup menu item",
+      not any(m["name"] == "Backup Wipe Test Item" for m in menu_after))
+s, _st2 = call("GET", "/api/settings", token=admin)
+check("restore brought settings back", _st2["name"] == _orig_name, str(_st2))
+s, pays_after = call("GET", "/api/payments?date_from=2020-01-01&date_to=2100-01-01", token=admin)
+check("restore kept payment history", s == 200
+      and pays_after["summary"]["count"] == bk["counts"]["payments"], str(pays_after)[:200])
+s, d = call("POST", "/api/open", {"code": "SPICE", "passcode": "spice123"})
+_vamsi = next(x for x in d["staff"] if x["name"] == "Vamsi")
+s, d = call("POST", "/api/staff/login", {"code": "SPICE", "staff_id": _vamsi["id"], "pin": "1111"})
+check("admin PIN still works after restore", s == 200, str(d))
+if s == 200: admin = d["token"]
+s, aud = call("GET", "/api/audit", token=admin)
+check("restore audit-logged", any("Backup restored" in a["action"] for a in aud), str(aud)[:200])
+
 print(f"\n{passed} passed, {failed} failed")
 raise SystemExit(1 if failed else 0)
