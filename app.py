@@ -32,6 +32,7 @@ app.add_middleware(GZipMiddleware, minimum_size=500)  # smaller payloads on slow
 @app.middleware("http")
 async def security_middleware(req, call_next):
     _limit = 10_000_000 if req.url.path.startswith("/api/settings/backup/") else 1_000_000
+    _maybe_daily_cleanup()  # monthly auto-cleanup, checked once a day
     if int(req.headers.get("content-length") or 0) > _limit:
         return JSONResponse({"detail": "Request too large"}, status_code=413)
     try:
@@ -221,7 +222,7 @@ CREATE TABLE IF NOT EXISTS owners(id INTEGER PRIMARY KEY, username TEXT UNIQUE, 
 CREATE TABLE IF NOT EXISTS restaurants(id INTEGER PRIMARY KEY, code TEXT UNIQUE, name TEXT, passcode_hash TEXT,
   location TEXT DEFAULT '', phone TEXT DEFAULT '', upi_id TEXT DEFAULT '', gst_percent REAL DEFAULT 5,
   online_on INT DEFAULT 1, active INT DEFAULT 1, created TEXT,
-  access_open TEXT DEFAULT '10:15', access_close TEXT DEFAULT '22:00');
+  access_open TEXT DEFAULT '10:15', access_close TEXT DEFAULT '22:00', auto_cleanup INT DEFAULT 1);
 CREATE TABLE IF NOT EXISTS staff(id INTEGER PRIMARY KEY, restaurant_id INT, name TEXT, role TEXT, shift TEXT,
   pin_hash TEXT, must_change INT DEFAULT 1, failed INT DEFAULT 0, locked_until TEXT, active INT DEFAULT 1, token_version INT DEFAULT 0);
 CREATE TABLE IF NOT EXISTS menu_items(id INTEGER PRIMARY KEY, restaurant_id INT, name TEXT, category TEXT,
@@ -236,7 +237,10 @@ CREATE TABLE IF NOT EXISTS kitchen_tickets(id INTEGER PRIMARY KEY, restaurant_id
 CREATE TABLE IF NOT EXISTS order_items(id INTEGER PRIMARY KEY, order_id INT, menu_item_id INT, name TEXT,
   price REAL, qty INT, note TEXT DEFAULT '', ticket_id INT);
 CREATE TABLE IF NOT EXISTS payments(id INTEGER PRIMARY KEY, restaurant_id INT, order_id INT, amount REAL,
-  method TEXT, by_staff TEXT DEFAULT '', created TEXT);
+  method TEXT, by_staff TEXT DEFAULT '', created TEXT,
+  order_code TEXT DEFAULT '', order_token INT, order_type TEXT DEFAULT '',
+  customer_name TEXT DEFAULT '', phone TEXT DEFAULT '', table_name TEXT DEFAULT '',
+  bill_total REAL, discount_percent REAL DEFAULT 0, order_status TEXT DEFAULT '');
 CREATE TABLE IF NOT EXISTS reservations(id INTEGER PRIMARY KEY, restaurant_id INT, code TEXT, name TEXT, phone TEXT,
   rdate TEXT, rtime TEXT, guests INT, table_id INT, status TEXT DEFAULT 'booked', created TEXT);
 CREATE TABLE IF NOT EXISTS attendance(id INTEGER PRIMARY KEY, restaurant_id INT, staff_id INT, adate TEXT,
@@ -284,15 +288,15 @@ STAFF = [("Vamsi","Admin","Flexible","1111"),("Krishna","Manager","Flexible","22
 
 def seed():
     c = db(); c.executescript(SCHEMA)
-    cols = [r[1] for r in c.execute("PRAGMA table_info(owners)")]
+    cols = [r[1] for r in c.execute("PRAGMA table_info(owners)").fetchall()]
     if "recovery_hash" not in cols:
         c.execute("ALTER TABLE owners ADD COLUMN recovery_hash TEXT DEFAULT ''")
     if "token_version" not in cols:
         c.execute("ALTER TABLE owners ADD COLUMN token_version INT DEFAULT 0")
-    tcols = [r[1] for r in c.execute("PRAGMA table_info(tables_)")]
+    tcols = [r[1] for r in c.execute("PRAGMA table_info(tables_)").fetchall()]
     if "active" not in tcols:
         c.execute("ALTER TABLE tables_ ADD COLUMN active INT DEFAULT 1")
-    rcols = [r[1] for r in c.execute("PRAGMA table_info(restaurants)")]
+    rcols = [r[1] for r in c.execute("PRAGMA table_info(restaurants)").fetchall()]
     if "access_open" not in rcols:
         c.execute("ALTER TABLE restaurants ADD COLUMN access_open TEXT DEFAULT '10:15'")
     if "access_close" not in rcols:
@@ -305,13 +309,23 @@ def seed():
                   "WHERE access_open='09:00' AND access_close='23:00'",
                   (DEFAULT_ACCESS_OPEN, DEFAULT_ACCESS_CLOSE))
         c.execute("INSERT INTO app_meta(key,value) VALUES('access_hours_default_v2','1')")
-    ocols = [r[1] for r in c.execute("PRAGMA table_info(orders)")]
+    if "auto_cleanup" not in rcols:
+        c.execute("ALTER TABLE restaurants ADD COLUMN auto_cleanup INT DEFAULT 1")
+    pcols = [r[1] for r in c.execute("PRAGMA table_info(payments)").fetchall()]
+    for col, ddl in [("order_code", "TEXT DEFAULT ''"), ("order_token", "INT"),
+                     ("order_type", "TEXT DEFAULT ''"), ("customer_name", "TEXT DEFAULT ''"),
+                     ("phone", "TEXT DEFAULT ''"), ("table_name", "TEXT DEFAULT ''"),
+                     ("bill_total", "REAL"), ("discount_percent", "REAL DEFAULT 0"),
+                     ("order_status", "TEXT DEFAULT ''")]:
+        if col not in pcols:
+            c.execute(f"ALTER TABLE payments ADD COLUMN {col} {ddl}")
+    ocols = [r[1] for r in c.execute("PRAGMA table_info(orders)").fetchall()]
     for col, ddl in [("partner_platform", "TEXT DEFAULT ''"),
                      ("partner_order_id", "TEXT DEFAULT ''"),
                      ("partner_amount", "REAL DEFAULT 0")]:
         if col not in ocols:
             c.execute(f"ALTER TABLE orders ADD COLUMN {col} {ddl}")
-    scols = [r[1] for r in c.execute("PRAGMA table_info(staff)")]
+    scols = [r[1] for r in c.execute("PRAGMA table_info(staff)").fetchall()]
     if "token_version" not in scols:
         c.execute("ALTER TABLE staff ADD COLUMN token_version INT DEFAULT 0")
     if not c.execute("SELECT id FROM owners").fetchone():
@@ -332,7 +346,113 @@ def seed():
                       (rid, f"T{i}", 2 if i <= 4 else 4 if i <= 10 else 6))
     c.commit(); c.close()
 
+
+# ---------- monthly auto-cleanup ----------
+# Keeps the database small: once a day (and on startup) delete finished
+# orders / bookings / notifications older than 30 days. Payments and
+# payment history are NEVER deleted: before an old order goes, its bill
+# context (code, customer, table, bill total) is snapshotted onto its
+# payment rows, so payment history + CSV stay complete forever. Staff,
+# menu, tables, settings and audit are never touched. Admin can turn
+# this off in Settings (auto_cleanup, ON by default).
+CLEANUP_DAYS = 30
+_cleanup_lock = threading.Lock()
+_cleanup_last_check = ""
+
+def _snapshot_payments(c, rid, order_ids):
+    """Copy bill context onto payment rows so history survives order deletion."""
+    if not order_ids: return
+    gstp = c.execute("SELECT gst_percent FROM restaurants WHERE id=?", (rid,)).fetchone()[0]
+    for oid in order_ids:
+        o = one(c.execute("SELECT * FROM orders WHERE id=? AND restaurant_id=?", (oid, rid)))
+        if not o: continue
+        sub = c.execute("SELECT COALESCE(SUM(price*qty),0) FROM order_items WHERE order_id=?",
+                        (oid,)).fetchone()[0]
+        disc = round(sub * (o["discount_percent"] or 0) / 100, 2)
+        total = round(sub - disc + round((sub - disc) * gstp / 100, 2), 2)
+        tbl = one(c.execute("SELECT name FROM tables_ WHERE id=?", (o["table_id"],))) if o["table_id"] else None
+        c.execute("UPDATE payments SET order_code=?,order_token=?,order_type=?,customer_name=?,"
+                  "phone=?,table_name=?,bill_total=?,discount_percent=?,order_status=? "
+                  "WHERE restaurant_id=? AND order_id=?",
+                  (o["code"], o["token"], o["type"], o["customer_name"] or "",
+                   o["phone"] or "", tbl["name"] if tbl else "", total,
+                   o["discount_percent"] or 0, o["status"], rid, oid))
+
+def monthly_cleanup(c=None, force=False, only_rid=None):
+    """Delete >30-day finished data per restaurant. Returns {rid: counts}."""
+    own = c is None
+    if own: c = db()
+    result = {}
+    try:
+        cutoff = (datetime.now(timezone.utc).replace(tzinfo=None)
+                  - timedelta(days=CLEANUP_DAYS)).isoformat(timespec="seconds")
+        cutoff_date = (now_ist().date() - timedelta(days=CLEANUP_DAYS)).isoformat()
+        for r in rows(c.execute("SELECT id, auto_cleanup FROM restaurants")):
+            rid = r["id"]
+            if only_rid is not None and rid != only_rid:
+                continue
+            if not r.get("auto_cleanup", 1):
+                continue  # Admin turned it OFF: delete nothing
+            marker = f"auto_cleanup_last_{rid}"
+            last = one(c.execute("SELECT value FROM app_meta WHERE key=?", (marker,)))
+            if not force and last and last["value"] == today():
+                continue  # already checked today
+            old_orders = [x["id"] for x in rows(c.execute(
+                "SELECT id FROM orders WHERE restaurant_id=? AND created<? "
+                "AND status IN ('paid','cancelled','rejected','no_show')", (rid, cutoff)))]
+            _snapshot_payments(c, rid, old_orders)  # history first, always
+            items = tickets = 0
+            for oid in old_orders:
+                items += c.execute("DELETE FROM order_items WHERE order_id=?", (oid,)).rowcount
+                tickets += c.execute("DELETE FROM kitchen_tickets WHERE order_id=?", (oid,)).rowcount
+                c.execute("DELETE FROM display_state WHERE restaurant_id=? AND order_id=?", (rid, oid))
+                c.execute("DELETE FROM orders WHERE id=? AND restaurant_id=?", (oid, rid))
+            bookings = c.execute(
+                "DELETE FROM reservations WHERE restaurant_id=? AND (rdate<? "
+                "OR (status IN ('cancelled','no-show','seated') AND created<?))",
+                (rid, cutoff_date, cutoff)).rowcount
+            notifs = c.execute("DELETE FROM notifications WHERE restaurant_id=? AND created<?",
+                               (rid, cutoff)).rowcount
+            counts = {"orders": len(old_orders), "order_items": items,
+                      "kitchen_tickets": tickets, "bookings": bookings,
+                      "notifications": notifs}
+            result[rid] = counts
+            if any(counts.values()):
+                audit(c, rid, "system",
+                      f"Monthly auto-cleanup: deleted {counts['orders']} old orders, "
+                      f"{bookings} bookings, {notifs} notifications (older than "
+                      f"{CLEANUP_DAYS} days). Payments/payment history kept.")
+            c.execute("INSERT INTO app_meta(key,value) VALUES(?,?) "
+                      "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                      (marker, today()))
+        c.commit()
+    except Exception:
+        try: c.rollback()
+        except Exception: pass
+        raise
+    finally:
+        if own: c.close()
+    return result
+
+def _maybe_daily_cleanup():
+    """Daily check from live traffic (server may run for weeks without restart)."""
+    global _cleanup_last_check
+    if _cleanup_last_check == today():
+        return
+    with _cleanup_lock:
+        if _cleanup_last_check == today():
+            return
+        _cleanup_last_check = today()
+    def _run():
+        try: monthly_cleanup()
+        except Exception: pass  # cleanup must never break the app
+    threading.Thread(target=_run, daemon=True).start()
+
 seed()
+try:
+    monthly_cleanup()  # startup check (once a day per restaurant)
+except Exception:
+    pass  # never block startup on cleanup
 
 # ---------- auth ----------
 # Stateless signed session tokens (HMAC-SHA256). Sessions survive server
@@ -430,6 +550,7 @@ def pub_restaurant(r):
     d["access_close"] = r.get("access_close") or DEFAULT_ACCESS_CLOSE
     d["access_open_now"] = access_open_now(r)
     d["access_hours_label"] = access_hours_label(r)
+    d["auto_cleanup"] = 1 if r.get("auto_cleanup", 1) else 0
     return d
 
 def _mins(hhmm, default):
@@ -497,6 +618,7 @@ class SettingsIn(BaseModel):
     name: str = ""; location: str = ""; phone: str = ""; upi_id: str = ""
     gst_percent: float = 5; online_on: int = 1
     access_open: str | None = None; access_close: str | None = None
+    auto_cleanup: int | None = None
 
 # ---------- serializers ----------
 def order_dict(c, o, role, detail=False):
@@ -1397,10 +1519,18 @@ def payment_history(c, rid, date_from, date_to, method, q, show_phone=False):
     if date_from > date_to: raise HTTPException(400, "From date must be before To date")
     if method and method not in PAY_METHODS + ("other",):
         raise HTTPException(400, "Invalid payment method filter")
-    sql = ("SELECT p.*, o.code order_code, o.token, o.type, o.customer_name, o.phone, "
-           "o.status order_status, o.discount_percent, t.name table_name, "
+    # LEFT JOIN + snapshot columns: payment history stays complete even after
+    # monthly auto-cleanup deletes the old order itself.
+    sql = ("SELECT p.id,p.restaurant_id,p.order_id,p.amount,p.method,p.by_staff,"
+           "p.created,p.bill_total, COALESCE(o.code, NULLIF(p.order_code,'')) order_code, "
+           "COALESCE(o.token, p.order_token) token, COALESCE(o.type, p.order_type) type, "
+           "COALESCE(o.customer_name, p.customer_name) customer_name, "
+           "COALESCE(o.phone, p.phone) phone, "
+           "COALESCE(o.status, NULLIF(p.order_status,''), 'paid') order_status, "
+           "COALESCE(o.discount_percent, p.discount_percent, 0) discount_percent, "
+           "COALESCE(t.name, p.table_name) table_name, "
            "(SELECT COALESCE(SUM(p2.amount),0) FROM payments p2 WHERE p2.order_id=p.order_id AND p2.id<=p.id) paid_up_to "
-           "FROM payments p JOIN orders o ON o.id=p.order_id "
+           "FROM payments p LEFT JOIN orders o ON o.id=p.order_id "
            "LEFT JOIN tables_ t ON t.id=o.table_id "
            "WHERE p.restaurant_id=? AND date(p.created,'+5 hours','+30 minutes') BETWEEN ? AND ?")
     args = [rid, date_from, date_to]
@@ -1409,8 +1539,10 @@ def payment_history(c, rid, date_from, date_to, method, q, show_phone=False):
     elif method:
         sql += " AND p.method=?"; args.append(method)
     if q:
-        sql += (" AND (o.code LIKE ? ESCAPE '\\' OR o.customer_name LIKE ? ESCAPE '\\' "
-                "OR o.phone LIKE ? ESCAPE '\\' OR CAST(o.token AS TEXT)=?)")
+        sql += (" AND (COALESCE(o.code,p.order_code) LIKE ? ESCAPE '\\' "
+                "OR COALESCE(o.customer_name,p.customer_name) LIKE ? ESCAPE '\\' "
+                "OR COALESCE(o.phone,p.phone) LIKE ? ESCAPE '\\' "
+                "OR CAST(COALESCE(o.token,p.order_token) AS TEXT)=?)")
         esc_q = q.strip().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
         like = f"%{esc_q}%"; args += [like, like, like, q.strip().lstrip("#")]
     sql += " ORDER BY p.id DESC"
@@ -1418,9 +1550,19 @@ def payment_history(c, rid, date_from, date_to, method, q, show_phone=False):
     totals = {}  # order_id -> (bill_total, paid_total, balance) via order_dict math
     for p in pays:
         if p["order_id"] not in totals:
-            o = get_order(c, rid, p["order_id"])
-            d = order_dict(c, o, "Admin")
-            totals[p["order_id"]] = (d["total"], d["paid"], d["balance"])
+            o = one(c.execute("SELECT * FROM orders WHERE id=? AND restaurant_id=?",
+                              (p["order_id"], rid)))
+            if o:  # order still present: live bill math
+                d = order_dict(c, o, "Admin")
+                totals[p["order_id"]] = (d["total"], d["paid"], d["balance"])
+            else:  # order auto-cleaned: snapshot taken before deletion
+                paid_total = c.execute(
+                    "SELECT COALESCE(SUM(amount),0) FROM payments WHERE order_id=?",
+                    (p["order_id"],)).fetchone()[0]
+                total = p.get("bill_total")
+                total = round(total, 2) if total is not None else round(paid_total, 2)
+                totals[p["order_id"]] = (total, round(paid_total, 2),
+                                         round(total - paid_total, 2))
         total, paid, balance = totals[p["order_id"]]
         p["amount"] = round(p["amount"], 2)
         p["bill_total"] = total; p["paid_total"] = paid; p["balance"] = balance
@@ -1501,13 +1643,25 @@ def put_settings(body: SettingsIn, req: Request):
     for label, v in (("open", ao), ("close", ac)):
         if not re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", str(v)):
             c.close(); raise HTTPException(400, f"Access {label} time must be HH:MM (24-hour)")
+    aclean = (1 if body.auto_cleanup else 0) if body.auto_cleanup is not None \
+        else (1 if r.get("auto_cleanup", 1) else 0)
     c.execute("UPDATE restaurants SET name=?,location=?,phone=?,upi_id=?,gst_percent=?,online_on=?,"
-              "access_open=?,access_close=? WHERE id=?",
+              "access_open=?,access_close=?,auto_cleanup=? WHERE id=?",
               (clean(body.name, 80) or r["name"], clean(body.location, 200), phone, upi,
-               body.gst_percent, body.online_on, ao, ac, s["rid"]))
+               body.gst_percent, body.online_on, ao, ac, aclean, s["rid"]))
     audit(c, s["rid"], s["staff"]["name"],
           f"Settings updated (customer access {ao}-{ac} IST)")
     c.commit(); c.close(); return {"ok": True}
+
+@app.post("/api/settings/cleanup/run")
+def run_cleanup_now(req: Request):
+    """Admin: run monthly auto-cleanup now (same rules; payments kept)."""
+    s = staff_auth(req); require(s, "Admin"); c = s["_c"]
+    r = one(c.execute("SELECT auto_cleanup FROM restaurants WHERE id=?", (s["rid"],)))
+    counts = monthly_cleanup(c, force=True, only_rid=s["rid"]).get(s["rid"], {})
+    c.close()
+    return {"ok": True, "deleted": counts, "auto_cleanup": 1 if r.get("auto_cleanup", 1) else 0,
+            "note": "Payments/payment history are never deleted."}
 
 @app.post("/api/settings/online/{state}")
 def toggle_online(state: int, req: Request):
@@ -1532,7 +1686,8 @@ def _backup_data(c, rid):
     data = {
         "restaurant": {k: r.get(k) for k in
                        ("code", "name", "location", "phone", "upi_id", "gst_percent",
-                        "online_on", "active", "access_open", "access_close")},
+                        "online_on", "active", "access_open", "access_close",
+                        "auto_cleanup")},
         "staff": rows(c.execute(
             "SELECT id,name,role,shift,active FROM staff WHERE restaurant_id=? ORDER BY id", (rid,))),
         "menu_items": rows(c.execute(
@@ -1552,8 +1707,9 @@ def _backup_data(c, rid):
             "SELECT id,order_id,status,created FROM kitchen_tickets "
             "WHERE restaurant_id=? ORDER BY id", (rid,))),
         "payments": rows(c.execute(
-            "SELECT id,order_id,amount,method,by_staff,created FROM payments "
-            "WHERE restaurant_id=? ORDER BY id", (rid,))),
+            "SELECT id,order_id,amount,method,by_staff,created,order_code,order_token,"
+            "order_type,customer_name,phone,table_name,bill_total,discount_percent,"
+            "order_status FROM payments WHERE restaurant_id=? ORDER BY id", (rid,))),
         "reservations": rows(c.execute(
             "SELECT id,code,name,phone,rdate,rtime,guests,table_id,status,created "
             "FROM reservations WHERE restaurant_id=? ORDER BY id", (rid,))),
@@ -1678,7 +1834,10 @@ def _validate_backup(bk, cur, actor_name=None):
         if x.get("status", "pending") not in ("pending", "preparing", "ready", "done", "cancelled"):
             _bk_err("kitchen ticket status is invalid")
     for x in payments:
-        if x.get("order_id") not in order_ids: _bk_err("payment refers to a missing order")
+        # A payment whose order was monthly-auto-cleaned carries a snapshot
+        # (order_code etc.) and is valid on its own — history is permanent.
+        if x.get("order_id") not in order_ids and not x.get("order_code"):
+            _bk_err("payment refers to a missing order")
         _bk_num(x.get("amount"), 0, 10000000, "payment amount")
         # cash/upi/card plus partner methods (zomato/swiggy) from manual orders
         if not re.fullmatch(r"[a-z][a-z0-9_-]{1,19}", str(x.get("method") or "")):
@@ -1799,10 +1958,16 @@ async def restore_backup(req: Request):
                  clean(x.get("note"), 200), ticket_map.get(x.get("ticket_id"))))
         for x in payments:
             c.execute(
-                "INSERT INTO payments(restaurant_id,order_id,amount,method,by_staff,created)"
-                " VALUES(?,?,?,?,?,?)",
-                (rid, order_map[x["order_id"]], float(x["amount"]), x["method"],
-                 clean(x.get("by_staff"), 80), clean(x.get("created") or now(), 40)))
+                "INSERT INTO payments(restaurant_id,order_id,amount,method,by_staff,created,"
+                "order_code,order_token,order_type,customer_name,phone,table_name,bill_total,discount_percent,order_status) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (rid, order_map.get(x["order_id"], -int(x["order_id"])),
+                 float(x["amount"]), x["method"],
+                 clean(x.get("by_staff"), 80), clean(x.get("created") or now(), 40),
+                 clean(x.get("order_code"), 40), x.get("order_token"),
+                 clean(x.get("order_type"), 30), clean(x.get("customer_name"), 80),
+                 clean(x.get("phone"), 20), clean(x.get("table_name"), 40),
+                 x.get("bill_total"), float(x.get("discount_percent") or 0),
+                 clean(x.get("order_status"), 30)))
         for x in reservations:
             c.execute(
                 "INSERT INTO reservations(restaurant_id,code,name,phone,rdate,rtime,guests,table_id,"
@@ -1838,12 +2003,13 @@ async def restore_backup(req: Request):
                        clean(x.get("created") or now(), 40)))
         c.execute(
             "UPDATE restaurants SET name=?,location=?,phone=?,upi_id=?,gst_percent=?,online_on=?,"
-            "access_open=?,access_close=? WHERE id=?",
+            "access_open=?,access_close=?,auto_cleanup=? WHERE id=?",
             (clean(rest.get("name"), 80) or cur["name"], clean(rest.get("location"), 200),
              clean(rest.get("phone"), 20), clean(rest.get("upi_id"), 80), float(gst),
              1 if rest.get("online_on", cur["online_on"]) else 0,
              rest.get("access_open") or cur.get("access_open") or DEFAULT_ACCESS_OPEN,
-             rest.get("access_close") or cur.get("access_close") or DEFAULT_ACCESS_CLOSE, rid))
+             rest.get("access_close") or cur.get("access_close") or DEFAULT_ACCESS_CLOSE,
+             1 if rest.get("auto_cleanup", cur.get("auto_cleanup", 1)) else 0, rid))
         counts = {"staff": len(staff), "menu_items": len(menu), "tables": len(tables),
                   "orders": len(orders), "payments": len(payments),
                   "reservations": len(reservations)}
@@ -1915,7 +2081,9 @@ async def view_backup(req: Request):
     for x in reservations: day(str(x.get("rdate") or "")[:10])["bookings"] += 1
     CAP = 1000
     out_payments = [{
-        "id": x["id"], "order_code": order_by_id[x["order_id"]]["code"],
+        "id": x["id"],
+        "order_code": (order_by_id.get(x["order_id"]) or {}).get("code")
+                      or x.get("order_code") or "",
         "amount": float(x["amount"]), "method": x["method"],
         "by_staff": x.get("by_staff") or "", "created": x.get("created"),
         "date": _ist_date(x.get("created")),
@@ -2054,19 +2222,26 @@ async def merge_backup(req: Request):
         order_code = {x["id"]: x["code"] for x in v["orders"]}
         existing_pays = {(x["code"], round(float(x["amount"]), 2), x["method"], x["created"])
                          for x in rows(c.execute(
-                             "SELECT o.code,p.amount,p.method,p.created FROM payments p "
-                             "JOIN orders o ON o.id=p.order_id WHERE p.restaurant_id=?", (rid,)))}
+                             "SELECT COALESCE(o.code,p.order_code) code,p.amount,p.method,"
+                             "p.created FROM payments p LEFT JOIN orders o ON o.id=p.order_id "
+                             "WHERE p.restaurant_id=?", (rid,)))}
         for x in v["payments"]:
-            key = (order_code[x["order_id"]], round(float(x["amount"]), 2),
-                   x["method"], x.get("created"))
+            key = (order_code.get(x["order_id"]) or x.get("order_code"),
+                   round(float(x["amount"]), 2), x["method"], x.get("created"))
             if key in existing_pays:
                 skipped["payments"] += 1
             else:
                 c.execute(
-                    "INSERT INTO payments(restaurant_id,order_id,amount,method,by_staff,created)"
-                    " VALUES(?,?,?,?,?,?)",
-                    (rid, order_map[x["order_id"]], float(x["amount"]), x["method"],
-                     clean(x.get("by_staff"), 80), clean(x.get("created") or now(), 40)))
+                    "INSERT INTO payments(restaurant_id,order_id,amount,method,by_staff,created,"
+                    "order_code,order_token,order_type,customer_name,phone,table_name,bill_total,discount_percent,order_status) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (rid, order_map.get(x["order_id"], -int(x["order_id"])),
+                     float(x["amount"]), x["method"],
+                     clean(x.get("by_staff"), 80), clean(x.get("created") or now(), 40),
+                     clean(x.get("order_code"), 40), x.get("order_token"),
+                 clean(x.get("order_type"), 30), clean(x.get("customer_name"), 80),
+                 clean(x.get("phone"), 20), clean(x.get("table_name"), 40),
+                 x.get("bill_total"), float(x.get("discount_percent") or 0),
+                 clean(x.get("order_status"), 30)))
                 existing_pays.add(key); added["payments"] += 1
         existing_res = {x["code"] for x in rows(
             c.execute("SELECT code FROM reservations WHERE restaurant_id=?", (rid,)))}
@@ -2235,7 +2410,7 @@ def public_reserve(code: str, body: ReservationIn, req: Request):
             c.close(); raise HTTPException(409, "That table is already booked at that time. Choose another table/time.")
     else:
         booked = {x[0] for x in c.execute("SELECT table_id FROM reservations WHERE restaurant_id=? AND rdate=? AND rtime=? AND status='booked'",
-                                          (r["id"], body.rdate, body.rtime))}
+                                          (r["id"], body.rdate, body.rtime)).fetchall()}
         free = [t for t in rows(c.execute("SELECT * FROM tables_ WHERE restaurant_id=? AND COALESCE(active,1)=1 ORDER BY seats", (r["id"],)))
                 if t["id"] not in booked and t["seats"] >= body.guests]
         if not free:
