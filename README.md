@@ -164,7 +164,12 @@ Full backup & restore → Download full backup** saves one JSON file with menu,
 tables, staff (names/roles/shifts only — never PINs), orders, payments,
 bookings, attendance and settings. Download it regularly (daily is best) and
 keep it safe on your phone/Drive — it contains customer phone numbers, so do
-not share it publicly. **Restore** in the same Settings card replaces that
+not share it publicly. **View old backup** in the same card opens a backup
+read-only — summary plus payments/orders/bookings by date — without touching
+current data. **Merge old backup** adds only missing old records into current
+data (duplicates skipped by order/booking code and payment identity, nothing
+deleted), so yesterday and today stay together in one payment history.
+**Restore** in the same Settings card replaces that
 restaurant's data with the backup (with confirmation); existing staff keep
 their current PIN, new staff from a backup get temporary PIN `1234` and must
 change it. On your own server/PC you can also run `./backup.sh` for a

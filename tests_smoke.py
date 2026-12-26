@@ -718,22 +718,80 @@ s, aud = call("GET", "/api/audit", token=admin)
 check("restore audit-logged", any("Backup restored" in a["action"] for a in aud), str(aud)[:200])
 
 
+
+print("== backup viewer + merge (non-destructive) ==")
+s, d = call("POST", "/api/settings/backup/view", {"backup": bk}, token=cashier)
+check("cashier cannot view backup", s == 403)
+s, menu_before = call("GET", "/api/menu", token=admin)
+s, vw = call("POST", "/api/settings/backup/view", {"backup": bk}, token=admin)
+check("admin views old backup read-only", s == 200 and vw.get("read_only") is True
+      and vw["counts"]["orders"] == bk["counts"]["orders"]
+      and vw["counts"]["payments"] == bk["counts"]["payments"]
+      and len(vw["payments"]) == bk["counts"]["payments"]
+      and len(vw["orders"]) == bk["counts"]["orders"], str(vw)[:200])
+check("viewer by_date totals match",
+      sum(d["payments"] for d in vw["by_date"]) == bk["counts"]["payments"]
+      and sum(d["orders"] for d in vw["by_date"]) == bk["counts"]["orders"]
+      and abs(sum(d["payment_total"] for d in vw["by_date"]) - vw["payment_total"]) < 0.01)
+check("viewer payments carry order code + date",
+      all(p["order_code"] and p["date"] for p in vw["payments"]))
+s, menu_after_view = call("GET", "/api/menu", token=admin)
+check("viewing changed nothing", len(menu_after_view) == len(menu_before))
+s, d = call("POST", "/api/settings/backup/view", {"backup": {"format": "nope"}}, token=admin)
+check("viewer rejects invalid backup", s == 400)
+s, d = call("POST", "/api/settings/backup/merge", {"backup": bk}, token=admin)
+check("merge without confirm rejected", s == 400)
+s, d = call("POST", "/api/settings/backup/merge", {"confirm": True, "backup": bk}, token=cashier)
+check("cashier cannot merge backup", s == 403)
+s, d = call("POST", "/api/settings/backup/merge", {"confirm": True, "backup": bk}, token=admin)
+check("merge same backup adds nothing (dedupe)", s == 200
+      and d["added"]["orders"] == 0 and d["added"]["payments"] == 0
+      and d["added"]["reservations"] == 0
+      and d["skipped"]["orders"] == bk["counts"]["orders"]
+      and d["skipped"]["payments"] == bk["counts"]["payments"], str(d))
+# simulate an older day: one order + its payments + one booking not in current data
+import copy as _copy
+old = _copy.deepcopy(bk)
+_old_order = old["data"]["orders"][0]
+_old_order["code"] = "ORD-OLDDAY-0001"
+_old_pays = [p for p in old["data"]["payments"] if p["order_id"] == _old_order["id"]]
+if old["data"]["reservations"]:
+    old["data"]["reservations"][0]["code"] = "BK-OLDDAY-1"
+s, d = call("POST", "/api/menu", {"name": "Merge Keep Test Item", "category": "Test",
+            "price": 55, "veg": 1, "available": 1, "stock": 5}, token=admin)
+check("mutate: current-only menu item added", s == 200, str(d))
+s, d = call("POST", "/api/settings/backup/merge", {"confirm": True, "backup": old}, token=admin)
+check("merge adds missing old records only", s == 200 and d["added"]["orders"] == 1
+      and d["added"]["payments"] == len(_old_pays)
+      and d["added"]["reservations"] == (1 if old["data"]["reservations"] else 0), str(d))
+s, menu_merged = call("GET", "/api/menu", token=admin)
+check("merge kept current data", any(m["name"] == "Merge Keep Test Item" for m in menu_merged))
+s, pays_merged = call("GET", "/api/payments?date_from=2020-01-01&date_to=2100-01-01", token=admin)
+check("merge payment history = current + old day", s == 200 and
+      pays_merged["summary"]["count"] == bk["counts"]["payments"] + len(_old_pays),
+      str(pays_merged)[:200])
+s, d = call("POST", "/api/settings/backup/merge", {"confirm": True, "backup": old}, token=admin)
+check("merge again is idempotent", s == 200 and d["added"]["orders"] == 0
+      and d["added"]["payments"] == 0 and d["added"]["reservations"] == 0, str(d))
+s, aud = call("GET", "/api/audit", token=admin)
+check("merge audit-logged", any("Backup merged" in a["action"] for a in aud), str(aud)[:200])
+
 print("== service worker auto-update / cache-busting ==")
 import urllib.request as _u
 _idx = _u.urlopen(BASE + "/").read().decode()
-check("index references versioned assets", "/static/app.js?v=v24" in _idx and "/static/style.css?v=v24" in _idx)
+check("index references versioned assets", "/static/app.js?v=v25" in _idx and "/static/style.css?v=v25" in _idx)
 check("index reloads once on SW controllerchange", "controllerchange" in _idx and "sv-sw-reloaded" in _idx)
-_sw = _u.urlopen(BASE + "/sw.js?v=v24")
+_sw = _u.urlopen(BASE + "/sw.js?v=v25")
 _swt = _sw.read().decode()
-check("sw is v24 with skipWaiting+claim+forced tab reload",
-      'VERSION = "v24"' in _swt and "skipWaiting" in _swt and "clients.claim" in _swt and "navigate" in _swt)
+check("sw is v25 with skipWaiting+claim+forced tab reload",
+      'VERSION = "v25"' in _swt and "skipWaiting" in _swt and "clients.claim" in _swt and "navigate" in _swt)
 check("sw served no-store", "no-store" in (_sw.headers.get("Cache-Control") or ""))
-_ver = _u.urlopen(BASE + "/static/app.js?v=v24")
+_ver = _u.urlopen(BASE + "/static/app.js?v=v25")
 check("versioned asset immutable", "immutable" in (_ver.headers.get("Cache-Control") or ""))
 _unver = _u.urlopen(BASE + "/static/app.js")
 check("unversioned asset revalidates", "no-cache" in (_unver.headers.get("Cache-Control") or ""))
 
-_appjs = _u.urlopen(BASE + "/static/app.js?v=v24").read().decode()
+_appjs = _u.urlopen(BASE + "/static/app.js?v=v25").read().decode()
 check("no pencil edit marks", "\u270f" not in _appjs and "table-actions" in _appjs)
 check("waking gated by session warm flag + 1.5s delay",
       "sv_server_warm" in _appjs and "markServerWarm" in _appjs and "1500" in _appjs)

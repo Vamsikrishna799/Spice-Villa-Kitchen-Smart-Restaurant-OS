@@ -29,7 +29,7 @@ app.add_middleware(GZipMiddleware, minimum_size=500)  # smaller payloads on slow
 # ---------- security middleware ----------
 @app.middleware("http")
 async def security_middleware(req, call_next):
-    _limit = 10_000_000 if req.url.path == "/api/settings/backup/restore" else 1_000_000
+    _limit = 10_000_000 if req.url.path.startswith("/api/settings/backup/") else 1_000_000
     if int(req.headers.get("content-length") or 0) > _limit:
         return JSONResponse({"detail": "Request too large"}, status_code=413)
     try:
@@ -1485,6 +1485,96 @@ def _bk_str(v, maxlen, label, required=False):
         _bk_err(f"{label} is missing or too long")
     return v.strip()
 
+def _validate_backup(bk, cur, actor_name=None):
+    """Validate a backup payload; returns dict of its lists. Raises 400.
+    actor_name set (full restore) also requires that Admin inside backup."""
+    if not isinstance(bk, dict) or bk.get("format") != BACKUP_FORMAT \
+            or bk.get("version") != BACKUP_VERSION or not isinstance(bk.get("data"), dict):
+        _bk_err("wrong format or version — download a fresh backup from Settings")
+    data = bk["data"]
+    rest = data.get("restaurant") or {}
+    if not isinstance(rest, dict): _bk_err("restaurant settings missing")
+    if rest.get("code") and str(rest["code"]).upper() != str(cur["code"]).upper():
+        _bk_err(f"backup is for restaurant {rest.get('code')}, "
+                           f"but you are signed in to {cur['code']}")
+    staff = _bk_list(data, "staff", 200); menu = _bk_list(data, "menu_items", 1000)
+    tables = _bk_list(data, "tables", 500); orders = _bk_list(data, "orders", 20000)
+    items = _bk_list(data, "order_items", 50000); tickets = _bk_list(data, "kitchen_tickets", 20000)
+    payments = _bk_list(data, "payments", 20000); reservations = _bk_list(data, "reservations", 20000)
+    attendance = _bk_list(data, "attendance", 50000); flags = _bk_list(data, "customer_flags", 10000)
+    counters = _bk_list(data, "counters", 100); notifs = _bk_list(data, "notifications", 50000)
+    audit_rows = _bk_list(data, "audit", 50000)
+    staff_ids = _bk_ids(staff, "staff"); menu_ids = _bk_ids(menu, "menu_items")
+    table_ids = _bk_ids(tables, "tables"); order_ids = _bk_ids(orders, "orders")
+    ticket_ids = _bk_ids(tickets, "kitchen_tickets")
+    _bk_ids(items, "order_items"); _bk_ids(payments, "payments")
+    _bk_ids(reservations, "reservations"); _bk_ids(attendance, "attendance")
+    _bk_ids(notifs, "notifications"); _bk_ids(audit_rows, "audit")
+    roles = ("Admin", "Manager", "Cashier", "Waiter", "Kitchen")
+    for x in staff:
+        _bk_str(x.get("name"), 80, "staff name", True)
+        if x.get("role") not in roles: _bk_err("staff role is invalid")
+        _bk_str(x.get("shift"), 40, "staff shift")
+    if not any(x["role"] == "Admin" and x.get("active", 1) for x in staff):
+        _bk_err("backup has no active Admin — restore would lock you out")
+    if actor_name and not any(x["role"] == "Admin" and x.get("active", 1)
+               and str(x["name"]).strip().lower() == actor_name.strip().lower()
+               for x in staff):
+        _bk_err(f"backup does not contain you ({actor_name}, Admin) — "
+                "restore would lock you out")
+    for x in menu:
+        _bk_str(x.get("name"), 120, "menu name", True); _bk_str(x.get("category"), 60, "menu category")
+        _bk_num(x.get("price"), 0, 100000, "menu price"); _bk_num(x.get("stock", 50), 0, 1000000, "menu stock")
+    for x in tables:
+        _bk_str(x.get("name"), 40, "table name", True); _bk_num(x.get("seats", 4), 1, 50, "table seats")
+        if x.get("status", "free") not in ("free", "occupied", "reserved", "billed"):
+            _bk_err("table status is invalid")
+    order_statuses = ("new", "pending_confirmation", "preparing", "ready", "served",
+                      "billed", "paid", "cancelled", "rejected", "no_show")
+    for x in orders:
+        _bk_str(x.get("code"), 40, "order code", True); _bk_str(x.get("type"), 30, "order type", True)
+        if x.get("status") not in order_statuses: _bk_err("order status is invalid")
+        _bk_num(x.get("discount_percent", 0), 0, 100, "discount")
+        _bk_num(x.get("partner_amount", 0) or 0, 0, 10000000, "partner amount")
+        if x.get("table_id") is not None and x["table_id"] not in table_ids:
+            _bk_err("order refers to a missing table")
+        if x.get("waiter_id") is not None and x["waiter_id"] not in staff_ids:
+            _bk_err("order refers to missing staff")
+    for x in items:
+        if x.get("order_id") not in order_ids: _bk_err("order item refers to a missing order")
+        if x.get("menu_item_id") is not None and x["menu_item_id"] not in menu_ids:
+            _bk_err("order item refers to a missing menu item")
+        if x.get("ticket_id") is not None and x["ticket_id"] not in ticket_ids:
+            _bk_err("order item refers to a missing kitchen ticket")
+        _bk_num(x.get("price"), 0, 100000, "item price"); _bk_num(x.get("qty"), 1, 10000, "item qty")
+    for x in tickets:
+        if x.get("order_id") not in order_ids: _bk_err("kitchen ticket refers to a missing order")
+        if x.get("status", "pending") not in ("pending", "preparing", "ready", "done", "cancelled"):
+            _bk_err("kitchen ticket status is invalid")
+    for x in payments:
+        if x.get("order_id") not in order_ids: _bk_err("payment refers to a missing order")
+        _bk_num(x.get("amount"), 0, 10000000, "payment amount")
+        # cash/upi/card plus partner methods (zomato/swiggy) from manual orders
+        if not re.fullmatch(r"[a-z][a-z0-9_-]{1,19}", str(x.get("method") or "")):
+            _bk_err("payment method is invalid")
+    for x in reservations:
+        _bk_str(x.get("code"), 40, "booking code", True)
+        if x.get("table_id") is not None and x["table_id"] not in table_ids:
+            _bk_err("booking refers to a missing table")
+        if x.get("status", "booked") not in ("booked", "seated", "cancelled", "no-show"):
+            _bk_err("booking status is invalid")
+    for x in attendance + notifs:
+        if x.get("staff_id") not in staff_ids: _bk_err("attendance/notification refers to missing staff")
+    gst = _bk_num(rest.get("gst_percent", cur["gst_percent"]), 0, 50, "GST %")
+    for k in ("access_open", "access_close"):
+        if rest.get(k) and not re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", str(rest[k])):
+            _bk_err(f"{k} must be HH:MM")
+    return {"data": data, "rest": rest, "staff": staff, "menu": menu,
+            "tables": tables, "orders": orders, "items": items, "tickets": tickets,
+            "payments": payments, "reservations": reservations,
+            "attendance": attendance, "flags": flags, "counters": counters,
+            "notifs": notifs, "audit_rows": audit_rows, "gst": gst}
+
 @app.post("/api/settings/backup/restore")
 async def restore_backup(req: Request):
     s = staff_auth(req); require(s, "Admin"); c = s["_c"]; rid = s["rid"]
@@ -1493,91 +1583,17 @@ async def restore_backup(req: Request):
     if not isinstance(body, dict) or body.get("confirm") is not True:
         c.close(); raise HTTPException(400, "Restore not confirmed")
     bk = body.get("backup")
-    if not isinstance(bk, dict) or bk.get("format") != BACKUP_FORMAT \
-            or bk.get("version") != BACKUP_VERSION or not isinstance(bk.get("data"), dict):
-        c.close(); _bk_err("wrong format or version — download a fresh backup from Settings")
-    data = bk["data"]
     cur = one(c.execute("SELECT * FROM restaurants WHERE id=?", (rid,)))
-    rest = data.get("restaurant") or {}
-    if not isinstance(rest, dict): c.close(); _bk_err("restaurant settings missing")
-    if rest.get("code") and str(rest["code"]).upper() != str(cur["code"]).upper():
-        c.close(); _bk_err(f"backup is for restaurant {rest.get('code')}, "
-                           f"but you are signed in to {cur['code']}")
     try:
-        staff = _bk_list(data, "staff", 200); menu = _bk_list(data, "menu_items", 1000)
-        tables = _bk_list(data, "tables", 500); orders = _bk_list(data, "orders", 20000)
-        items = _bk_list(data, "order_items", 50000); tickets = _bk_list(data, "kitchen_tickets", 20000)
-        payments = _bk_list(data, "payments", 20000); reservations = _bk_list(data, "reservations", 20000)
-        attendance = _bk_list(data, "attendance", 50000); flags = _bk_list(data, "customer_flags", 10000)
-        counters = _bk_list(data, "counters", 100); notifs = _bk_list(data, "notifications", 50000)
-        audit_rows = _bk_list(data, "audit", 50000)
-        staff_ids = _bk_ids(staff, "staff"); menu_ids = _bk_ids(menu, "menu_items")
-        table_ids = _bk_ids(tables, "tables"); order_ids = _bk_ids(orders, "orders")
-        ticket_ids = _bk_ids(tickets, "kitchen_tickets")
-        _bk_ids(items, "order_items"); _bk_ids(payments, "payments")
-        _bk_ids(reservations, "reservations"); _bk_ids(attendance, "attendance")
-        _bk_ids(notifs, "notifications"); _bk_ids(audit_rows, "audit")
-        roles = ("Admin", "Manager", "Cashier", "Waiter", "Kitchen")
-        for x in staff:
-            _bk_str(x.get("name"), 80, "staff name", True)
-            if x.get("role") not in roles: _bk_err("staff role is invalid")
-            _bk_str(x.get("shift"), 40, "staff shift")
-        if not any(x["role"] == "Admin" and x.get("active", 1) for x in staff):
-            _bk_err("backup has no active Admin — restore would lock you out")
-        if not any(x["role"] == "Admin" and x.get("active", 1)
-                   and str(x["name"]).strip().lower() == s["staff"]["name"].strip().lower()
-                   for x in staff):
-            _bk_err(f"backup does not contain you ({s['staff']['name']}, Admin) — "
-                    "restore would lock you out")
-        for x in menu:
-            _bk_str(x.get("name"), 120, "menu name", True); _bk_str(x.get("category"), 60, "menu category")
-            _bk_num(x.get("price"), 0, 100000, "menu price"); _bk_num(x.get("stock", 50), 0, 1000000, "menu stock")
-        for x in tables:
-            _bk_str(x.get("name"), 40, "table name", True); _bk_num(x.get("seats", 4), 1, 50, "table seats")
-            if x.get("status", "free") not in ("free", "occupied", "reserved", "billed"):
-                _bk_err("table status is invalid")
-        order_statuses = ("new", "pending_confirmation", "preparing", "ready", "served",
-                          "billed", "paid", "cancelled", "rejected", "no_show")
-        for x in orders:
-            _bk_str(x.get("code"), 40, "order code", True); _bk_str(x.get("type"), 30, "order type", True)
-            if x.get("status") not in order_statuses: _bk_err("order status is invalid")
-            _bk_num(x.get("discount_percent", 0), 0, 100, "discount")
-            _bk_num(x.get("partner_amount", 0) or 0, 0, 10000000, "partner amount")
-            if x.get("table_id") is not None and x["table_id"] not in table_ids:
-                _bk_err("order refers to a missing table")
-            if x.get("waiter_id") is not None and x["waiter_id"] not in staff_ids:
-                _bk_err("order refers to missing staff")
-        for x in items:
-            if x.get("order_id") not in order_ids: _bk_err("order item refers to a missing order")
-            if x.get("menu_item_id") is not None and x["menu_item_id"] not in menu_ids:
-                _bk_err("order item refers to a missing menu item")
-            if x.get("ticket_id") is not None and x["ticket_id"] not in ticket_ids:
-                _bk_err("order item refers to a missing kitchen ticket")
-            _bk_num(x.get("price"), 0, 100000, "item price"); _bk_num(x.get("qty"), 1, 10000, "item qty")
-        for x in tickets:
-            if x.get("order_id") not in order_ids: _bk_err("kitchen ticket refers to a missing order")
-            if x.get("status", "pending") not in ("pending", "preparing", "ready", "done", "cancelled"):
-                _bk_err("kitchen ticket status is invalid")
-        for x in payments:
-            if x.get("order_id") not in order_ids: _bk_err("payment refers to a missing order")
-            _bk_num(x.get("amount"), 0, 10000000, "payment amount")
-            # cash/upi/card plus partner methods (zomato/swiggy) from manual orders
-            if not re.fullmatch(r"[a-z][a-z0-9_-]{1,19}", str(x.get("method") or "")):
-                _bk_err("payment method is invalid")
-        for x in reservations:
-            _bk_str(x.get("code"), 40, "booking code", True)
-            if x.get("table_id") is not None and x["table_id"] not in table_ids:
-                _bk_err("booking refers to a missing table")
-            if x.get("status", "booked") not in ("booked", "seated", "cancelled", "no-show"):
-                _bk_err("booking status is invalid")
-        for x in attendance + notifs:
-            if x.get("staff_id") not in staff_ids: _bk_err("attendance/notification refers to missing staff")
-        gst = _bk_num(rest.get("gst_percent", cur["gst_percent"]), 0, 50, "GST %")
-        for k in ("access_open", "access_close"):
-            if rest.get(k) and not re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", str(rest[k])):
-                _bk_err(f"{k} must be HH:MM")
+        v = _validate_backup(bk, cur, actor_name=s["staff"]["name"])
     except HTTPException:
         c.close(); raise
+    (data, rest, staff, menu, tables, orders, items, tickets, payments,
+     reservations, attendance, flags, counters, notifs, audit_rows, gst) = (
+        v["data"], v["rest"], v["staff"], v["menu"], v["tables"], v["orders"],
+        v["items"], v["tickets"], v["payments"], v["reservations"],
+        v["attendance"], v["flags"], v["counters"], v["notifs"],
+        v["audit_rows"], v["gst"])
     # ---- replace this restaurant's data in one transaction ----
     existing = {(x["name"].strip().lower(), x["role"]): x for x in rows(c.execute(
         "SELECT * FROM staff WHERE restaurant_id=?", (rid,)))}
@@ -1720,6 +1736,267 @@ async def restore_backup(req: Request):
             "token": fresh_token,
             "note": "Staff who already existed keep their current PIN. "
                     "New staff from the backup use temporary PIN 1234 and must change it."}
+
+# ---------- backup viewer + merge (Admin only, non-destructive) ----------
+# Viewer: upload an old backup and READ it (summary, payments/orders/bookings
+# by date) without touching current data. Merge: add only the records that
+# are missing from current data (dedupe by order code / booking code /
+# payment identity), never deleting or overwriting what is already here.
+# This is the answer to "yesterday + today both in one place": keep daily
+# backups, view any day, merge old days back in when needed.
+
+async def _read_backup_body(req, s, need_confirm):
+    c = s["_c"]
+    try: body = await req.json()
+    except Exception: c.close(); _bk_err("not valid JSON")
+    if not isinstance(body, dict):
+        c.close(); _bk_err("not valid JSON")
+    if need_confirm and body.get("confirm") is not True:
+        c.close(); raise HTTPException(400, "Merge not confirmed")
+    cur = one(c.execute("SELECT * FROM restaurants WHERE id=?", (s["rid"],)))
+    try:
+        v = _validate_backup(body.get("backup"), cur)
+    except HTTPException:
+        c.close(); raise
+    return body.get("backup"), v
+
+def _ist_date(iso):
+    d = to_ist(iso)
+    return d.date().isoformat() if d else str(iso or "")[:10]
+
+@app.post("/api/settings/backup/view")
+async def view_backup(req: Request):
+    s = staff_auth(req); require(s, "Admin"); c = s["_c"]
+    bk, v = await _read_backup_body(req, s, need_confirm=False)
+    c.close()  # read-only: current data is never touched
+    orders, payments, reservations = v["orders"], v["payments"], v["reservations"]
+    order_by_id = {x["id"]: x for x in orders}
+    table_by_id = {x["id"]: x["name"] for x in v["tables"]}
+    items_by_order = {}
+    for it in v["items"]:
+        items_by_order.setdefault(it["order_id"], []).append(it)
+    paid_by_order = {}
+    for pay in payments:
+        paid_by_order[pay["order_id"]] = paid_by_order.get(pay["order_id"], 0) + float(pay["amount"])
+    by_date = {}
+    def day(d):
+        return by_date.setdefault(d, {"date": d, "orders": 0, "payments": 0,
+                                      "payment_total": 0.0, "bookings": 0})
+    for x in orders: day(_ist_date(x.get("created")))["orders"] += 1
+    for x in payments:
+        e = day(_ist_date(x.get("created"))); e["payments"] += 1
+        e["payment_total"] = round(e["payment_total"] + float(x["amount"]), 2)
+    for x in reservations: day(str(x.get("rdate") or "")[:10])["bookings"] += 1
+    CAP = 1000
+    out_payments = [{
+        "id": x["id"], "order_code": order_by_id[x["order_id"]]["code"],
+        "amount": float(x["amount"]), "method": x["method"],
+        "by_staff": x.get("by_staff") or "", "created": x.get("created"),
+        "date": _ist_date(x.get("created")),
+    } for x in sorted(payments, key=lambda z: str(z.get("created") or ""), reverse=True)[:CAP]]
+    out_orders = []
+    for x in sorted(orders, key=lambda z: str(z.get("created") or ""), reverse=True)[:CAP]:
+        its = items_by_order.get(x["id"], [])
+        out_orders.append({
+            "code": x["code"], "token": x.get("token"), "type": x["type"],
+            "status": x["status"], "customer_name": x.get("customer_name") or "",
+            "phone": mask_phone(x.get("phone") or ""),
+            "table": table_by_id.get(x.get("table_id"), ""),
+            "items": ", ".join(f"{i.get('name')} x{i.get('qty')}" for i in its),
+            "subtotal": round(sum(float(i["price"]) * int(i["qty"]) for i in its), 2),
+            "paid": round(paid_by_order.get(x["id"], 0), 2),
+            "created": x.get("created"), "date": _ist_date(x.get("created")),
+        })
+    out_bookings = [{
+        "code": x["code"], "name": x.get("name") or "",
+        "phone": mask_phone(x.get("phone") or ""), "rdate": x.get("rdate"),
+        "rtime": x.get("rtime"), "guests": x.get("guests"),
+        "table": table_by_id.get(x.get("table_id"), ""), "status": x.get("status"),
+        "date": str(x.get("rdate") or "")[:10],
+    } for x in sorted(reservations, key=lambda z: (str(z.get("rdate") or ""),
+                                                   str(z.get("rtime") or "")), reverse=True)[:CAP]]
+    return {
+        "ok": True, "read_only": True,
+        "exported_at": bk.get("exported_at"),
+        "restaurant": {k: v["rest"].get(k) for k in ("code", "name", "location")},
+        "counts": {k: len(v[k]) for k in ("staff", "menu", "tables", "orders",
+                                          "payments", "reservations", "attendance")},
+        "payment_total": round(sum(float(x["amount"]) for x in payments), 2),
+        "by_date": sorted(by_date.values(), key=lambda z: z["date"], reverse=True),
+        "payments": out_payments, "orders": out_orders, "bookings": out_bookings,
+        "truncated": len(payments) > CAP or len(orders) > CAP or len(reservations) > CAP,
+    }
+
+@app.post("/api/settings/backup/merge")
+async def merge_backup(req: Request):
+    s = staff_auth(req); require(s, "Admin"); c = s["_c"]; rid = s["rid"]
+    bk, v = await _read_backup_body(req, s, need_confirm=True)
+    added = {"staff": 0, "menu_items": 0, "tables": 0, "orders": 0,
+             "payments": 0, "reservations": 0, "attendance": 0}
+    skipped = {"orders": 0, "payments": 0, "reservations": 0}
+    temp_pin_staff = []
+    try:
+        c.execute("BEGIN")
+        staff_map = {}
+        existing_staff = {(x["name"].strip().lower(), x["role"]): x["id"] for x in rows(
+            c.execute("SELECT id,name,role FROM staff WHERE restaurant_id=?", (rid,)))}
+        for x in v["staff"]:
+            key = (str(x["name"]).strip().lower(), x["role"])
+            if key in existing_staff:
+                staff_map[x["id"]] = existing_staff[key]
+            else:
+                cur2 = c.execute(
+                    "INSERT INTO staff(restaurant_id,name,role,shift,pin_hash,must_change,active,token_version)"
+                    " VALUES(?,?,?,?,?,1,?,0)",
+                    (rid, clean(x["name"], 80), x["role"],
+                     clean(x.get("shift") or "Flexible", 40), hash_secret("1234"),
+                     1 if x.get("active", 1) else 0))
+                staff_map[x["id"]] = cur2.lastrowid
+                existing_staff[key] = cur2.lastrowid
+                temp_pin_staff.append(x["name"]); added["staff"] += 1
+        menu_map = {}
+        existing_menu = {x["name"].strip().lower(): x["id"] for x in rows(
+            c.execute("SELECT id,name FROM menu_items WHERE restaurant_id=?", (rid,)))}
+        for x in v["menu"]:
+            key = str(x["name"]).strip().lower()
+            if key in existing_menu:
+                menu_map[x["id"]] = existing_menu[key]
+            else:
+                cur2 = c.execute(
+                    "INSERT INTO menu_items(restaurant_id,name,category,price,veg,available,stock)"
+                    " VALUES(?,?,?,?,?,?,?)",
+                    (rid, clean(x["name"], 120), clean(x.get("category") or "General", 60),
+                     float(x["price"]), 1 if x.get("veg", 1) else 0,
+                     1 if x.get("available", 1) else 0, int(x.get("stock", 50))))
+                menu_map[x["id"]] = cur2.lastrowid
+                existing_menu[key] = cur2.lastrowid; added["menu_items"] += 1
+        table_map = {}
+        existing_tables = {x["name"].strip().lower(): x["id"] for x in rows(
+            c.execute("SELECT id,name FROM tables_ WHERE restaurant_id=?", (rid,)))}
+        for x in v["tables"]:
+            key = str(x["name"]).strip().lower()
+            if key in existing_tables:
+                table_map[x["id"]] = existing_tables[key]
+            else:
+                cur2 = c.execute(
+                    "INSERT INTO tables_(restaurant_id,name,seats,status,active) VALUES(?,?,?,?,?)",
+                    (rid, clean(x["name"], 40), int(x.get("seats", 4)), "free",
+                     1 if x.get("active", 1) else 0))
+                table_map[x["id"]] = cur2.lastrowid
+                existing_tables[key] = cur2.lastrowid; added["tables"] += 1
+        # orders: dedupe by order code; existing orders are left exactly as-is
+        order_map, new_order_ids = {}, set()
+        existing_orders = {x["code"]: x["id"] for x in rows(
+            c.execute("SELECT id,code FROM orders WHERE restaurant_id=?", (rid,)))}
+        for x in v["orders"]:
+            if x["code"] in existing_orders:
+                order_map[x["id"]] = existing_orders[x["code"]]; skipped["orders"] += 1
+            else:
+                cur2 = c.execute(
+                    "INSERT INTO orders(restaurant_id,code,token,type,table_id,waiter_id,customer_name,"
+                    "phone,address,status,discount_percent,created,partner_platform,partner_order_id,"
+                    "partner_amount) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (rid, clean(x["code"], 40), int(x.get("token") or 0), clean(x["type"], 30),
+                     table_map.get(x.get("table_id")), staff_map.get(x.get("waiter_id")),
+                     clean(x.get("customer_name"), 80), clean(x.get("phone"), 20),
+                     clean(x.get("address"), 300), x["status"],
+                     float(x.get("discount_percent") or 0), clean(x.get("created") or now(), 40),
+                     clean(x.get("partner_platform"), 30), clean(x.get("partner_order_id"), 60),
+                     float(x.get("partner_amount") or 0)))
+                order_map[x["id"]] = cur2.lastrowid
+                existing_orders[x["code"]] = cur2.lastrowid
+                new_order_ids.add(x["id"]); added["orders"] += 1
+        ticket_map = {}
+        for x in v["tickets"]:
+            if x["order_id"] in new_order_ids:
+                cur2 = c.execute(
+                    "INSERT INTO kitchen_tickets(restaurant_id,order_id,status,created) VALUES(?,?,?,?)",
+                    (rid, order_map[x["order_id"]], x.get("status", "pending"),
+                     clean(x.get("created") or now(), 40)))
+                ticket_map[x["id"]] = cur2.lastrowid
+        for x in v["items"]:
+            if x["order_id"] in new_order_ids:
+                c.execute(
+                    "INSERT INTO order_items(order_id,menu_item_id,name,price,qty,note,ticket_id)"
+                    " VALUES(?,?,?,?,?,?,?)",
+                    (order_map[x["order_id"]], menu_map.get(x.get("menu_item_id")),
+                     clean(x.get("name"), 120), float(x["price"]), int(x["qty"]),
+                     clean(x.get("note"), 200), ticket_map.get(x.get("ticket_id"))))
+        # payments: dedupe by payment identity — same order code + amount +
+        # method + time (backup payment ids alone are not stable across a
+        # database reset, so identity is what prevents double-counting).
+        order_code = {x["id"]: x["code"] for x in v["orders"]}
+        existing_pays = {(x["code"], round(float(x["amount"]), 2), x["method"], x["created"])
+                         for x in rows(c.execute(
+                             "SELECT o.code,p.amount,p.method,p.created FROM payments p "
+                             "JOIN orders o ON o.id=p.order_id WHERE p.restaurant_id=?", (rid,)))}
+        for x in v["payments"]:
+            key = (order_code[x["order_id"]], round(float(x["amount"]), 2),
+                   x["method"], x.get("created"))
+            if key in existing_pays:
+                skipped["payments"] += 1
+            else:
+                c.execute(
+                    "INSERT INTO payments(restaurant_id,order_id,amount,method,by_staff,created)"
+                    " VALUES(?,?,?,?,?,?)",
+                    (rid, order_map[x["order_id"]], float(x["amount"]), x["method"],
+                     clean(x.get("by_staff"), 80), clean(x.get("created") or now(), 40)))
+                existing_pays.add(key); added["payments"] += 1
+        existing_res = {x["code"] for x in rows(
+            c.execute("SELECT code FROM reservations WHERE restaurant_id=?", (rid,)))}
+        for x in v["reservations"]:
+            if x["code"] in existing_res:
+                skipped["reservations"] += 1
+            else:
+                c.execute(
+                    "INSERT INTO reservations(restaurant_id,code,name,phone,rdate,rtime,guests,table_id,"
+                    "status,created) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                    (rid, clean(x["code"], 40), clean(x.get("name"), 80), clean(x.get("phone"), 20),
+                     clean(x.get("rdate"), 20), clean(x.get("rtime"), 20), int(x.get("guests") or 2),
+                     table_map.get(x.get("table_id")), x.get("status", "booked"),
+                     clean(x.get("created") or now(), 40)))
+                existing_res.add(x["code"]); added["reservations"] += 1
+        existing_att = {(x["staff_id"], x["adate"], x["checkin"]) for x in rows(
+            c.execute("SELECT staff_id,adate,checkin FROM attendance WHERE restaurant_id=?", (rid,)))}
+        for x in v["attendance"]:
+            key = (staff_map[x["staff_id"]], x.get("adate"), x.get("checkin"))
+            if key not in existing_att:
+                c.execute(
+                    "INSERT INTO attendance(restaurant_id,staff_id,adate,checkin,checkout)"
+                    " VALUES(?,?,?,?,?)",
+                    (rid, staff_map[x["staff_id"]], clean(x.get("adate"), 20),
+                     clean(x.get("checkin"), 40) or None, clean(x.get("checkout"), 40) or None))
+                existing_att.add(key); added["attendance"] += 1
+        for x in v["flags"]:
+            old = one(c.execute("SELECT * FROM customer_flags WHERE restaurant_id=? AND phone=?",
+                                (rid, clean(x.get("phone"), 20))))
+            if old:
+                c.execute("UPDATE customer_flags SET no_shows=?,blocked=? "
+                          "WHERE restaurant_id=? AND phone=?",
+                          (max(int(old["no_shows"] or 0), int(x.get("no_shows") or 0)),
+                           1 if (old["blocked"] or x.get("blocked")) else 0,
+                           rid, clean(x.get("phone"), 20)))
+            else:
+                c.execute("INSERT INTO customer_flags(restaurant_id,phone,no_shows,blocked,updated)"
+                          " VALUES(?,?,?,?,?)",
+                          (rid, clean(x.get("phone"), 20), int(x.get("no_shows") or 0),
+                           1 if x.get("blocked") else 0, clean(x.get("updated") or now(), 40)))
+        for x in v["counters"]:
+            c.execute("INSERT INTO counters(restaurant_id,kind,value) VALUES(?,?,?) "
+                      "ON CONFLICT(restaurant_id,kind) DO UPDATE SET value=max(value,excluded.value)",
+                      (rid, clean(x.get("kind"), 40), int(x.get("value") or 0)))
+        audit(c, rid, s["staff"]["name"],
+              f"Backup merged (+{added['orders']} orders, +{added['payments']} payments, "
+              f"+{added['reservations']} bookings; current data kept)")
+        c.commit()
+    except Exception:
+        c.rollback(); c.close()
+        raise HTTPException(400, "Merge failed — nothing was changed. Check the backup file.")
+    c.close()
+    return {"ok": True, "added": added, "skipped": skipped,
+            "temporary_pin_staff": temp_pin_staff,
+            "note": "Current data was kept. Only missing old records were added; "
+                    "duplicates (same order/booking code or same payment) were skipped."}
 
 @app.get("/api/audit")
 def get_audit(req: Request):

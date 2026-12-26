@@ -1527,17 +1527,28 @@ async function scrSettings(el) {
       backup regularly — daily is best — and keep the file safe on your phone/Drive.
       The file has customer phone numbers, so do not share it publicly.</div>
       <p class="small muted">Backup includes menu, tables, staff (names/roles/shifts only —
-      never PINs), orders, payments, bookings, attendance and settings.
-      Restore replaces this restaurant's current data with the backup.
+      never PINs), orders, payments, bookings, attendance and settings.</p>
+      <p class="small muted"><b>View old backup</b> = only see old days (payments / orders /
+      bookings by date) — current data is not touched.<br>
+      <b>Merge old backup</b> = add missing old records into current data, duplicates
+      skipped, nothing deleted. Yesterday + today stay together.<br>
+      <b>Restore backup</b> = replace current data with the backup (use after a reset).
       Staff who already exist keep their current PIN; new staff from a backup
       get temporary PIN 1234 and must change it.</p>
       <div id="backup-err"></div>
       <div class="row" style="gap:.6rem;flex-wrap:wrap">
         <button class="btn" onclick="downloadBackup()">⬇ Download full backup</button>
+        <label class="btn secondary" style="cursor:pointer">👁 View old backup
+          <input type="file" accept=".json,application/json"
+                 style="display:none" onchange="viewBackup(this)"></label>
+        <label class="btn secondary" style="cursor:pointer">➕ Merge old backup
+          <input type="file" accept=".json,application/json"
+                 style="display:none" onchange="mergeBackup(this)"></label>
         <label class="btn secondary" style="cursor:pointer">⬆ Restore backup
           <input type="file" id="backup-file" accept=".json,application/json"
                  style="display:none" onchange="restoreBackup(this)"></label>
       </div>
+      <div id="backup-view"></div>
     </div>
     <div class="card"><h2>Customer links</h2>
       <p>Online order: <a href="/order/${S.code}" target="_blank">/order/${S.code}</a><br>
@@ -1571,6 +1582,79 @@ async function downloadBackup() {
     a.click(); URL.revokeObjectURL(a.href);
     toast("Full backup downloaded ✓ Keep it safe");
   } catch (e) { toast(e.message); }
+}
+let _bkView = null;
+async function readBackupFile(input) {
+  const file = input.files && input.files[0]; input.value = "";
+  if (!file) return null;
+  if (file.size > 10_000_000) throw new Error("Backup file is too large (max 10 MB).");
+  let backup;
+  try { backup = JSON.parse(await file.text()); }
+  catch { throw new Error("That file is not a valid backup JSON file."); }
+  if (!backup || backup.format !== "spice-villa-backup" || !backup.data)
+    throw new Error("That file is not a Spice Villa backup. Download one from Settings first.");
+  return backup;
+}
+async function viewBackup(input) {
+  try {
+    const backup = await readBackupFile(input); if (!backup) return;
+    _bkView = await POST("/api/settings/backup/view", {backup});
+    renderBackupView("");
+    toast("Old backup opened for viewing — current data not changed ✓");
+  } catch (e) { $("#backup-err").innerHTML = errBox(e); toast(e.message); }
+}
+function renderBackupView(date) {
+  const v = _bkView; if (!v) return;
+  const f = rows => date ? rows.filter(r => r.date === date) : rows;
+  const pays = f(v.payments), ords = f(v.orders), bks = f(v.bookings);
+  const payTotal = pays.reduce((a, p) => a + p.amount, 0);
+  $("#backup-view").innerHTML = `
+    <div style="margin-top:1rem;border-top:1px solid var(--line,#e3ddc8);padding-top:1rem">
+      <h3>👁 Old backup — view only</h3>
+      <p class="small muted">Backup from ${esc(v.exported_at || "unknown date")} ·
+      ${v.counts.orders} orders · ${v.counts.payments} payments (₹${v.payment_total}) ·
+      ${v.counts.reservations} bookings. Current data is <b>not</b> changed.
+      ${v.truncated ? "Showing the latest 1000 of each." : ""}</p>
+      <label>See one day</label>
+      <select onchange="renderBackupView(this.value)">
+        <option value="">All days</option>
+        ${v.by_date.map(d => `<option value="${esc(d.date)}" ${d.date === date ? "selected" : ""}>
+          ${esc(d.date)} — ${d.orders} orders · ${d.payments} payments (₹${d.payment_total}) · ${d.bookings} bookings</option>`).join("")}
+      </select>
+      <h4>Payments (${pays.length}) · ₹${payTotal.toFixed(2)}</h4>
+      ${pays.length ? pays.slice(0, 100).map(p => `<div class="menu-item">
+        <span><b>₹${p.amount}</b> ${esc(p.method)} <span class="small muted">${esc(p.order_code)} · ${esc(p.by_staff)}</span></span>
+        <span class="small muted">${esc(p.date)} ${esc(fmtIST(p.created, true))}</span></div>`).join("")
+        : `<div class="empty">No payments${date ? " on this day" : ""}</div>`}
+      <h4>Orders (${ords.length})</h4>
+      ${ords.length ? ords.slice(0, 100).map(o => `<div class="menu-item">
+        <span><b>${esc(o.code)}</b> ${esc(o.type)} · ${esc(o.status)}
+        <span class="small muted">${esc(o.customer_name)} ${esc(o.phone)} ${esc(o.table)}</span><br>
+        <span class="small muted">${esc(o.items)}</span></span>
+        <span class="small muted">₹${o.subtotal} · paid ₹${o.paid}<br>${esc(o.date)}</span></div>`).join("")
+        : `<div class="empty">No orders${date ? " on this day" : ""}</div>`}
+      <h4>Bookings (${bks.length})</h4>
+      ${bks.length ? bks.slice(0, 100).map(b => `<div class="menu-item">
+        <span><b>${esc(b.code)}</b> ${esc(b.name)} <span class="small muted">${esc(b.phone)} ·
+        ${b.guests} guests · ${esc(b.table)} · ${esc(b.status)}</span></span>
+        <span class="small muted">${esc(b.rdate)} ${esc(b.rtime)}</span></div>`).join("")
+        : `<div class="empty">No bookings${date ? " on this day" : ""}</div>`}
+      <button class="btn secondary small" onclick="_bkView=null;document.querySelector('#backup-view').innerHTML=''">Close view</button>
+    </div>`;
+}
+async function mergeBackup(input) {
+  try {
+    const backup = await readBackupFile(input); if (!backup) return;
+    const c = backup.counts || {};
+    if (!confirm(`Merge backup from ${backup.exported_at || "unknown date"} into current data?\n\n` +
+      `${c.orders ?? "?"} orders · ${c.payments ?? "?"} payments · ${c.reservations ?? "?"} bookings\n\n` +
+      `Only missing old records are added. Duplicates are skipped and current data is NOT deleted.`)) return;
+    const res = await POST("/api/settings/backup/merge", {confirm: true, backup});
+    const a = res.added || {}, sk = res.skipped || {};
+    toast(`Merged ✓ +${a.orders} orders, +${a.payments} payments, +${a.reservations} bookings ` +
+          `(skipped duplicates: ${sk.orders} orders, ${sk.payments} payments, ${sk.reservations} bookings)`);
+    appShell("settings");
+  } catch (e) { $("#backup-err").innerHTML = errBox(e); toast(e.message); }
 }
 async function restoreBackup(input) {
   const file = input.files && input.files[0]; input.value = "";
