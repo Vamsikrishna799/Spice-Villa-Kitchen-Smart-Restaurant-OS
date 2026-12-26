@@ -953,3 +953,8 @@ th{color:var(--muted)}th,td{border-bottom-color:var(--line2)}
 .table-action:focus-visible{outline:2px solid #7d9b76;outline-offset:2px}
 .table-action.danger{color:#9a6a5a}
 .table-action.danger:hover{background:rgba(196,112,79,.14);color:#8a4a26}
+
+/* stable sidebar: collapse persisted, no re-render flicker */
+.sidebar{transition:margin-left .22s ease,opacity .22s ease}
+.shell.sidebar-collapsed .sidebar{margin-left:-248px;opacity:0;pointer-events:none}
+@media(max-width:860px){.sidebar-toggle{display:none}}

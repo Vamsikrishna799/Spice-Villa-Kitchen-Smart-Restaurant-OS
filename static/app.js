@@ -322,7 +322,7 @@ function route() {
   if (m = p.match(/^\/book\/([\w-]+)/)) return publicBook(m[1].toUpperCase());
   if (m = p.match(/^\/display\/([\w-]+)/)) return displayScreen(m[1].toUpperCase());
   if (p === "/owner") return ownerScreen();
-  if (S && S.token) return appShell("dashboard");
+  if (S && S.token) { const a = sidebarState().active; return appShell(NAV.some(n => n[0] === a && n[3].includes(S.staff.role)) ? a : "dashboard"); }
   const dev = deviceMemory();
   if (dev && dev.code && dev.staff)
     return pinPad(dev.code, {name: dev.restaurantName || ""}, dev.staff, true);
@@ -515,24 +515,54 @@ const NAV = [
   ["settings", "settings", "Settings", ["Admin"]],
 ];
 let currentScreen = "dashboard";
+let _shellKey = "";
+function sidebarState() {
+  try { return JSON.parse(localStorage.getItem("sv_sidebar") || "{}"); } catch { return {}; }
+}
+function saveSidebarState(patch) {
+  try { localStorage.setItem("sv_sidebar", JSON.stringify({...sidebarState(), ...patch})); } catch {}
+}
+function toggleSidebar() {
+  const shell = document.querySelector(".shell");
+  if (!shell) return;
+  const collapsed = shell.classList.toggle("sidebar-collapsed");
+  saveSidebarState({collapsed});
+}
 function appShell(screen) {
   currentScreen = screen;
   navPush({kind: "screen", screen});
+  saveSidebarState({active: screen});
   const role = S.staff.role;
   const nav = NAV.filter(n => n[3].includes(role));
-  $("#app").innerHTML = `<div class="shell">
-    <aside class="sidebar">
+  const key = S.code + "|" + S.staff.name + "|" + role;
+  const existing = document.querySelector(".shell .sidebar");
+  if (existing && _shellKey === key && document.querySelector("#screen")) {
+    // Stable shell: never rebuild the sidebar on navigation/polling.
+    // Only active highlight + screen content change, scroll is untouched.
+    document.querySelectorAll(".nav-item[data-screen]").forEach(b =>
+      b.classList.toggle("active", b.dataset.screen === screen));
+    document.querySelectorAll(".bottom-nav button[data-screen]").forEach(b =>
+      b.classList.toggle("active", b.dataset.screen === screen));
+    const backSlot = document.querySelector("#back-slot");
+    if (backSlot) backSlot.innerHTML = screen !== "dashboard" ? backBtn() : "";
+    updateOnlineBadge();
+  } else {
+    _shellKey = key;
+    const st = sidebarState();
+    $("#app").innerHTML = `<div class="shell ${st.collapsed ? "sidebar-collapsed" : ""}">
+    <aside class="sidebar" id="sidebar">
       <div class="brand"><div class="logo-badge small">SV</div>
         <div><b>${esc(S.restaurant.name)}</b><span class="small">${esc(S.staff.name)} · ${esc(role)}</span></div></div>
       <div class="nav-label">Restaurant</div>
-      ${nav.map(n => `<button class="nav-item ${n[0] === screen ? "active" : ""}" onclick="appShell('${n[0]}')">${icon(n[1])} ${n[2]}${n[0]==="onlineorders" ? ' <span class="nav-badge" id="online-badge" style="display:none"></span>' : ""}</button>`).join("")}
+      ${nav.map(n => `<button class="nav-item ${n[0] === screen ? "active" : ""}" data-screen="${n[0]}" onclick="appShell('${n[0]}')">${icon(n[1])} ${n[2]}${n[0]==="onlineorders" ? ' <span class="nav-badge" id="online-badge" style="display:none"></span>' : ""}</button>`).join("")}
       <div class="nav-label">Account</div>
       <button class="nav-item" onclick="changePinModal()">${icon("key")} Change PIN</button>
       <button class="nav-item" onclick="logout()">${icon("lock")} Lock / Sign out</button>
     </aside>
     <main class="main">
       <div class="topbar"><div class="row">
-        ${screen !== "dashboard" ? backBtn() : ""}
+        <button class="icon-btn sidebar-toggle" title="Menu" onclick="toggleSidebar()">☰</button>
+        <span id="back-slot">${screen !== "dashboard" ? backBtn() : ""}</span>
         <div class="who"><div class="avatar">${initials(S.staff.name)}</div>
         <div><b>${esc(S.staff.name)}</b><div class="muted small">${esc(role)} · ${esc(S.restaurant.name)}</div></div></div>
         </div><div class="row">
@@ -543,11 +573,17 @@ function appShell(screen) {
       <div id="screen"></div>
     </main>
     <nav class="bottom-nav">
-      ${nav.map(n => `<button class="${n[0] === screen ? "active" : ""}" onclick="appShell('${n[0]}')">
+      ${nav.map(n => `<button class="${n[0] === screen ? "active" : ""}" data-screen="${n[0]}" onclick="appShell('${n[0]}')">
         <span class="ic">${icon(n[1])}</span>${n[2]}</button>`).join("")}
     </nav>
   </div>`;
-  startClock(); updateOnlineBadge();
+    const sb = document.querySelector("#sidebar");
+    if (sb) {
+      if (st.scroll) sb.scrollTop = st.scroll;
+      sb.addEventListener("scroll", () => saveSidebarState({scroll: sb.scrollTop}), {passive: true});
+    }
+    startClock(); updateOnlineBadge();
+  }
   const el = $("#screen"); loading(el);
   ({dashboard: scrDashboard, orders: scrOrders, neworder: scrNewOrder, kitchen: scrKitchen,
     onlineorders: scrOnlineOrders, tables: scrTables, menu: scrMenu, reservations: scrReservations, staff: scrStaff,
