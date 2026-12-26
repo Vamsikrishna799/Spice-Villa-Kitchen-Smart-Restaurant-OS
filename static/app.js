@@ -147,7 +147,7 @@ function goBack() {
 function backBtn(label = "Back") {
   return `<button class="btn ghost small back-btn" onclick="goBack()">← ${label}</button>`;
 }
-function loading(el) { el.innerHTML = `<div class="skeleton">Loading…</div>`; }
+function loading(el) { el.innerHTML = `<div class="skeleton">Waking up…<div class="wake-bar"><span></span></div><div class="small">First open can take a few seconds — please wait</div></div>`; }
 function modal(html) {
   $("#modal-root").innerHTML = `<div class="modal-back" onclick="if(event.target===this)closeModal()">
     <div class="modal"><button class="modal-x" title="Close" onclick="closeModal()">✕</button>${html}</div></div>`;
@@ -159,6 +159,16 @@ function statusBadge(st) {
     pending_confirmation:"warn",rejected:"bad",no_show:"bad"};
   const label = {pending_confirmation:"Pending confirmation",no_show:"No-show"}[st] || st;
   return `<span class="badge ${map[st] || "grey"}">${esc(label)}</span>`;
+}
+
+function typeLabel(o) {
+  const t = typeof o === "string" ? o : (o && o.type) || "";
+  const map = {dinein: "Dine-in", takeaway: "Takeaway", "online-pickup": "Online · Pickup",
+    "online-delivery": "Online · Delivery", zomato: "🟥 ZOMATO", swiggy: "🟧 SWIGGY"};
+  let label = map[t] || t;
+  if (o && typeof o === "object" && o.partner_order_id)
+    label += " #" + o.partner_order_id;
+  return label;
 }
 
 /* ---------- inline SVG icons (stroke style) ---------- */
@@ -536,7 +546,7 @@ async function scrDashboard(el) {
     <h1 id="dash-greeting">${greeting()}, ${esc(d.name)}</h1>
     <div class="sub">${esc(S.staff.role)} · <span class="live-clock"></span></div></div>
     <div class="card spread"><div><b>Online orders ${d.online_on ? "🟢 ON" : "🔴 OFF"}</b>
-      <div class="small muted">${d.online_on ? "Customers can order online — orders come to Online Orders" : "Online ordering is closed — turn ON to accept orders"}</div></div>
+      <div class="small muted">${d.online_on ? "Customers can order online (pickup only) — orders come to Online Orders" : "Online ordering is closed — turn ON to accept orders"}${S.restaurant.access_hours_label ? " · Customer access: " + esc(S.restaurant.access_hours_label) : ""}</div></div>
       ${S.staff.role === "Admin"
         ? `<label class="switch"><input type="checkbox" ${d.online_on ? "checked" : ""}
              onchange="toggleOnline(this.checked)"><span class="track"></span></label>`
@@ -601,12 +611,15 @@ async function scrOnlineOrders(el) {
   const orders = (await GET("/api/orders")).filter(o => String(o.type).startsWith("online"));
   const pending = orders.filter(o => o.status === "pending_confirmation");
   el.innerHTML = `<h1>Online Orders ${pending.length ? `<span class="badge warn">${pending.length} to confirm</span>` : ""}</h1>
-    <p class="muted">Orders customers placed online. Confirm by call/WhatsApp first — kitchen starts only after you confirm.</p>
+    <p class="muted">Orders customers placed online (pickup only). Confirm by call/WhatsApp first — kitchen starts only after you confirm.</p>
+    <div class="card"><b>Zomato / Swiggy order?</b>
+      <p class="small muted">Auto orders need Zomato/Swiggy partner registration & approval. Until then, enter the partner order manually — kitchen and billing will see it marked ZOMATO/SWIGGY.</p>
+      <button class="btn secondary" onclick="appShell('neworder');setTimeout(()=>{const t=document.getElementById('no-type');if(t){t.value='zomato';t.dispatchEvent(new Event('change'));}},60)">＋ Add Zomato/Swiggy order</button></div>
     ${orderLinkCard()}
     ${orders.length ? orders.map(o => `
       <div class="card clickable" onclick="orderDetail(${o.id})">
         <div class="spread"><span class="order-code">${esc(o.code)}</span>${statusBadge(o.status)}</div>
-        <div class="small muted">Token ${o.token} · ${esc(o.type)}${o.customer_name ? " · " + esc(o.customer_name) : ""}${o.phone ? " · " + esc(o.phone) : ""} · ${esc(fmtIST(o.created))}</div>
+        <div class="small muted">Token ${o.token} · ${esc(typeLabel(o))}${o.customer_name ? " · " + esc(o.customer_name) : ""}${o.phone ? " · " + esc(o.phone) : ""} · ${esc(fmtIST(o.created))}</div>
         <div class="small">${o.items.map(i => `${i.qty}× ${esc(i.name)}`).join(", ")}</div>
         ${o.status === "pending_confirmation" ? `<div class="small" style="color:var(--warn);margin-top:.35rem"><b>Tap to call/WhatsApp and confirm →</b></div>` : ""}
         ${o.total !== undefined ? `<div class="spread" style="margin-top:.4rem"><span>Total <b>${inr(o.total)}</b></span><span>Balance <b>${inr(o.balance)}</b></span></div>` : ""}
@@ -624,7 +637,7 @@ async function scrOrders(el) {
     ${orders.length ? orders.map(o => `
       <div class="card clickable" onclick="orderDetail(${o.id})">
         <div class="spread"><span class="order-code">${esc(o.code)}</span>${statusBadge(o.status)}</div>
-        <div class="small muted">Token ${o.token} · ${esc(o.type)}${o.table_name ? " · Table " + esc(o.table_name) : ""}
+        <div class="small muted">Token ${o.token} · ${esc(typeLabel(o))}${o.table_name ? " · Table " + esc(o.table_name) : ""}
           ${o.customer_name ? " · " + esc(o.customer_name) : ""}${o.waiter_name ? " · " + esc(o.waiter_name) : ""}
           · ${esc(fmtIST(o.created))}</div>
         <div class="small">${o.items.map(i => `${i.qty}× ${esc(i.name)}`).join(", ")}</div>
@@ -714,8 +727,17 @@ async function scrNewOrder(el) {
   menuCache = menu;
   el.innerHTML = `<h1>New Order</h1><div class="card">
     <label>Order type</label>
-    <select id="no-type" onchange="document.getElementById('no-table-wrap').style.display=this.value==='dinein'?'block':'none'">
-      <option value="dinein">Dine-in</option><option value="takeaway">Takeaway</option></select>
+    <select id="no-type" onchange="noTypeChange()">
+      <option value="dinein">Dine-in</option><option value="takeaway">Takeaway</option>
+      <option value="zomato">🟥 Zomato (manual entry)</option>
+      <option value="swiggy">🟧 Swiggy (manual entry)</option></select>
+    <div id="no-partner-wrap" style="display:none">
+      <p class="small muted">Manual entry only — auto orders need Zomato/Swiggy partner registration & approval.
+      Kitchen ticket and bill will be marked with the platform name.</p>
+      <label>Partner order ID</label><input id="no-partner-id" placeholder="e.g. ZOM12345">
+      <label>Amount paid on platform / to collect (₹, optional)</label>
+      <input id="no-partner-amount" type="number" step="0.01" min="0" placeholder="0">
+    </div>
     <div id="no-table-wrap"><label>Table</label>
       <select id="no-table"><option value="">— Select table —</option>
       ${tables.filter(t => t.active !== 0).map(t => `<option value="${t.id}">${esc(t.name)} (${t.seats} seats)${t.status === "occupied" ? " · occupied" : ""}</option>`).join("")}
@@ -733,8 +755,7 @@ async function scrNewOrder(el) {
     </div>`;
   // Restore in-progress order draft (survives refresh / session re-entry)
   if (draft) {
-    if (draft.type) { $("#no-type").value = draft.type;
-      $("#no-table-wrap").style.display = draft.type === "dinein" ? "block" : "none"; }
+    if (draft.type) { $("#no-type").value = draft.type; noTypeChange(); }
     if (draft.table_id && $("#no-table")) $("#no-table").value = draft.table_id;
     if (draft.waiter_id && $("#no-waiter")) $("#no-waiter").value = draft.waiter_id;
     if (draft.customer_name) $("#no-name").value = draft.customer_name;
@@ -751,6 +772,13 @@ async function scrNewOrder(el) {
     if (f) { f.addEventListener("change", saveForm); f.addEventListener("input", saveForm); }
   });
 }
+function noTypeChange() {
+  const t = $("#no-type").value;
+  const tw = $("#no-table-wrap"); if (tw) tw.style.display = t === "dinein" ? "block" : "none";
+  const pw = $("#no-partner-wrap"); if (pw) pw.style.display = ["zomato","swiggy"].includes(t) ? "block" : "none";
+  const btn = $("#no-submit");
+  if (btn) btn.textContent = ["zomato","swiggy"].includes(t) ? "Add partner order ➜" : "Send to Kitchen ➜";
+}
 async function submitOrder() {
   const items = cartItems();
   if (!items.length) return toast("Add at least one item");
@@ -761,13 +789,18 @@ async function submitOrder() {
   if (phone === null) return;
   const btn = $("#no-submit"); btn.disabled = true; btn.innerHTML = '<span class="spinner"></span> Sending…';
   try {
-    const o = await POST("/api/orders", {type, table_id: tableId,
-      waiter_id: $("#no-waiter") && $("#no-waiter").value ? Number($("#no-waiter").value) : null,
-      customer_name: $("#no-name").value, phone, items});
+    const o = ["zomato", "swiggy"].includes(type)
+      ? await POST("/api/orders/partner", {platform: type,
+          partner_order_id: $("#no-partner-id").value.trim(),
+          amount: Number($("#no-partner-amount").value || 0),
+          customer_name: $("#no-name").value, phone, items})
+      : await POST("/api/orders", {type, table_id: tableId,
+          waiter_id: $("#no-waiter") && $("#no-waiter").value ? Number($("#no-waiter").value) : null,
+          customer_name: $("#no-name").value, phone, items});
     clearCartDraft(); cart = {};
     toast(`Order ${o.code} sent to kitchen ✓`);
     orderDetail(o.id);
-  } catch (e) { toast(e.message); btn.disabled = false; btn.textContent = "Send to Kitchen ➜"; }
+  } catch (e) { toast(e.message); btn.disabled = false; noTypeChange(); }
 }
 
 /* ---- order detail / billing ---- */
@@ -780,7 +813,7 @@ async function orderDetail(oid) {
     el.innerHTML = `
     ${backBtn("Back")} <button class="btn ghost small" onclick="appShell('orders')">All orders</button>
     <div class="spread" style="margin-top:.6rem"><h1>${esc(o.code)}</h1>${statusBadge(o.status)}</div>
-    <p class="muted">Token ${o.token} · ${esc(o.type)}${o.table_name ? " · Table " + esc(o.table_name) : ""}
+    <p class="muted">Token ${o.token} · ${esc(typeLabel(o))}${o.table_name ? " · Table " + esc(o.table_name) : ""}
       ${o.customer_name ? " · " + esc(o.customer_name) : ""}${o.phone ? " · " + esc(o.phone) : ""}
       ${o.waiter_name ? " · Waiter: " + esc(o.waiter_name) : ""}</p>
     <div class="card"><h2>Bill</h2>
@@ -800,6 +833,9 @@ async function orderDetail(oid) {
       <div class="menu-item"><span class="muted">Already paid</span><span>${inr(o.paid)}</span></div>
       <div class="menu-item"><b>Balance to pay</b><b style="font-size:1.25rem;color:${o.balance > 0 ? "var(--bad)" : "var(--ok)"}">${o.balance > 0 ? inr(o.balance) : "Paid ✓"}</b></div></div>` : "</div>"}
     </div>
+    ${o.partner_platform ? `<div class="card"><b>${esc(typeLabel(o))}</b>
+      <div class="small muted">Manual partner entry${o.partner_amount ? " · platform amount " + inr(o.partner_amount) : ""}.
+      Auto orders need partner registration & approval.</div></div>` : ""}
     ${o.status === "pending_confirmation" ? `<div class="card" style="border-color:var(--warn)">
       <h2>Pending confirmation</h2>
       <p class="muted">Online order. Kitchen has <b>not</b> started. Call or WhatsApp the customer
@@ -839,7 +875,7 @@ async function orderDetail(oid) {
           ? `<button class="btn ghost" onclick="if(confirm('Customer did not come? Mark no-show. Repeat no-shows get blocked from online ordering.'))noShowOrder(${o.id})">Mark no-show</button>` : ""}
       ` : ""}
     </div>
-    ${canBill && !["paid","cancelled","pending_confirmation","rejected","no_show"].includes(o.status) ? `
+    ${canBill && o.balance > 0.01 && !["paid","cancelled","pending_confirmation","rejected","no_show"].includes(o.status) ? `
     <div class="card bill-panel" style="margin-top:1rem"><h2>Take payment</h2>
       <div class="bill-step"><div class="bill-step-head"><span class="bill-num">6</span><b>How is customer paying?</b></div>
       <div class="pay-methods">
@@ -915,6 +951,7 @@ async function submitAddItems(oid) {
   try {
     await POST(`/api/orders/${oid}/items`, items);
     clearCartDraft(); cart = {};
+    saveCustomer(orderKey(code), {code: d.code, phone, token: d.token});
     closeModal(); toast("Add-on sent to kitchen ✓"); orderDetail(oid);
   } catch (e) { toast(e.message); }
 }
@@ -1012,7 +1049,7 @@ async function scrKitchen(el) {
     ${tickets.length ? `<div class="grid c3">${tickets.map(t => `
       <div class="card ticket ${t.status}">
         <div class="spread"><span class="token">Token ${t.token}</span>${statusBadge(t.status)}</div>
-        <div class="small muted">${esc(t.order_code)} · ${esc(t.type)}${t.table_name ? " · Table " + esc(t.table_name) : ""}
+        <div class="small muted">${esc(t.order_code)} · ${esc(typeLabel(t))}${t.table_name ? " · Table " + esc(t.table_name) : ""}
           · ${esc(fmtIST(t.created))}</div>
         <ul>${t.items.map(i => `<li><span class="q">${i.qty}×</span><span>${esc(i.name)}
           ${i.note ? ` <span class="muted">(${esc(i.note)})</span>` : ""}</span></li>`).join("")}</ul>
@@ -1262,7 +1299,7 @@ async function scrReports(el) {
         <div class="small muted">${r.paid_orders} of ${r.orders_count} orders paid</div></div>
       <div class="card stat"><div class="muted small">GST collected</div><div class="num">${inr(r.gst_total)}</div></div>
       <div class="card stat"><div class="muted small">Orders by type</div>
-        ${r.by_type.map(t => `<div>${esc(t.type)}: <b>${t.n}</b></div>`).join("") || '<div class="muted">None</div>'}</div>
+        ${r.by_type.map(t => `<div>${esc(typeLabel(t))}: <b>${t.n}</b></div>`).join("") || '<div class="muted">None</div>'}</div>
     </div>
     <div class="card"><h2>Payments by method</h2>
       ${r.payments_by_method.length ? `<table><tr><th>Method</th><th>Count</th><th>Amount</th></tr>
@@ -1397,6 +1434,15 @@ async function scrSettings(el) {
         <div class="small muted">ON = customers can order online. OFF = stop accepting online orders.</div></div>
         <label class="switch"><input type="checkbox" id="set-online" ${s.online_on ? "checked" : ""}>
         <span class="track"></span></label></div>
+      <label>Customer access time (online orders + table bookings, IST)</label>
+      <div class="row">
+        <div style="flex:1"><label>Open from</label>
+          <input id="set-access-open" type="time" value="${esc(s.access_open || "09:00")}"></div>
+        <div style="flex:1"><label>Close at</label>
+          <input id="set-access-close" type="time" value="${esc(s.access_close || "23:00")}"></div>
+      </div>
+      <p class="small muted">Outside this time customer pages show closed with these timings.
+      Same open & close time = open 24 hours. You can update this anytime.</p>
       <button class="btn" style="margin-top:1rem" onclick="saveSettings()">Save settings</button>
     </div>
     ${orderLinkCard()}
@@ -1431,7 +1477,8 @@ async function saveSettings() {
   try {
     await PUT("/api/settings", {name: $("#set-name").value, location: $("#set-location").value,
       phone, upi_id: $("#set-upi").value.trim(),
-      gst_percent: Number($("#set-gst").value), online_on: $("#set-online").checked ? 1 : 0});
+      gst_percent: Number($("#set-gst").value), online_on: $("#set-online").checked ? 1 : 0,
+      access_open: $("#set-access-open").value, access_close: $("#set-access-close").value});
     S.restaurant.name = $("#set-name").value; S.restaurant.location = $("#set-location").value;
     localStorage.setItem("sv_session", JSON.stringify(S));
     toast("Settings saved ✓"); appShell("settings");
@@ -1452,31 +1499,100 @@ function publicShell(restaurant, inner) {
     </div>${inner}
     <p class="center small muted" style="margin-top:1.6rem">${esc(restaurant.name)} — thank you for visiting</p></div>`;
 }
+
+/* ---- customer booking/order persistence (survives refresh) ---- */
+function saveCustomer(key, val) { try { localStorage.setItem(key, JSON.stringify(val)); } catch {} }
+function loadCustomer(key) { try { return JSON.parse(localStorage.getItem(key) || "null"); } catch { return null; } }
+function clearCustomer(key) { try { localStorage.removeItem(key); } catch {} }
+const bookingKey = code => "sv_booking_" + code;
+const orderKey = code => "sv_order_" + code;
+let allowAnotherBooking = false;
+function savedBookings(code) {
+  const v = loadCustomer(bookingKey(code));
+  if (!v) return [];
+  return Array.isArray(v) ? v : [v];  // older single-booking format
+}
+function saveBooking(code, entry) {
+  const list = savedBookings(code).filter(b => b.code !== entry.code);
+  list.push(entry); saveCustomer(bookingKey(code), list);
+}
+function bookingStatusHTML(code, r) {
+  return `<div class="card" style="border:2px solid var(--ok,#4a6b4a)">
+    <div class="spread"><b>Your booking</b>${statusBadge(r.status)}</div>
+    <div class="small" style="margin-top:.4rem">Table <b>${esc(r.table_name || r.table || "-")}</b> ·
+    ${esc(r.rdate)} at ${esc(r.rtime)} · ${r.guests} guests<br>
+    Booking code: <b>${esc(r.code)}</b></div>
+    <p class="small muted">Saved on your phone — refresh or reopen this page anytime to see your status.</p>
+    ${r.status === "booked" ? `<div class="row">
+      <button class="btn secondary small" onclick="restoreBooking('${code}')">Refresh status</button>
+      <button class="btn small" onclick="bookAnotherTable('${code}')">Book another table</button>
+      <button class="btn danger small" onclick="cancelBooking('${code}','${esc(r.code)}')">Cancel booking</button></div>` : ""}
+  </div>`;
+}
+function bookAnotherTable(code) {
+  if (!confirm("Book one more table with the same phone number? Your existing booking stays as it is.")) return;
+  allowAnotherBooking = true;
+  const saved = savedBookings(code)[0];
+  const ph = $("#pb-phone"); if (ph && saved) ph.value = saved.phone;
+  toast("OK — fill the form below for the extra table");
+  const form = $("#pb-name");
+  if (form) { form.scrollIntoView({behavior: "smooth", block: "center"}); form.focus(); }
+}
+async function restoreBooking(code) {
+  const list = savedBookings(code);
+  const box = $("#pb-saved"); if (!list.length || !box) return;
+  const cards = [], keep = [];
+  for (const saved of list) {
+    try {
+      const r = await api(`/api/public/${code}/reservation/${saved.code}?phone=${encodeURIComponent(saved.phone)}`, {}, "");
+      if (["cancelled", "no-show"].includes(r.status)) continue;
+      keep.push(saved); cards.push(bookingStatusHTML(code, r));
+    } catch { keep.push(saved); }  // keep saved; network may be waking up
+  }
+  if (keep.length) saveCustomer(bookingKey(code), keep); else clearCustomer(bookingKey(code));
+  box.innerHTML = cards.join("");
+  const last = keep[keep.length - 1];
+  const c = $("#pb-code"), ph = $("#pb-lookup-phone");
+  if (c && last) c.value = last.code; if (ph && last) ph.value = last.phone;
+}
+async function restoreOrder(code) {
+  const saved = loadCustomer(orderKey(code));
+  const box = $("#po-saved"); if (!saved || !box) return;
+  try {
+    const d = await api(`/api/public/${code}/order/${saved.code}?phone=${encodeURIComponent(saved.phone)}`, {}, "");
+    if (["paid", "cancelled", "rejected", "no_show"].includes(d.status)) clearCustomer(orderKey(code));
+    box.innerHTML = `<div class="card center" style="border:2px solid var(--ok,#4a6b4a)">
+      <b>Your last order</b><div class="token-big">#${d.token}</div>
+      <p class="muted">${esc(d.code)} · Total ${inr(d.total)}<br>Status: <b>${esc(String(d.status).replace(/_/g, " "))}</b></p>
+      <button class="btn secondary small" onclick="restoreOrder('${code}')">Refresh status</button></div>`;
+  } catch { /* keep saved */ }
+}
 async function publicOrder(code) {
   const el = $("#app"); loading(el);
   try {
     const d = await api(`/api/public/${code}`, {}, "");
     cartDraftKey = "sv_cart_public_" + code;
     const draft = restoreCart(); menuCache = d.menu;
-    if (!d.restaurant.online_on) {
+    if (!d.restaurant.online_on || d.restaurant.access_open_now === false) {
       el.innerHTML = publicShell(d.restaurant, `
         <div class="card center"><div class="empty"><span class="big">${icon("flame")}</span>
         <b>Online orders are currently closed.</b><br>
+        ${d.restaurant.access_hours_label ? "We accept online orders " + esc(d.restaurant.access_hours_label) + ".<br>" : ""}
         Please visit us or call ${esc(d.restaurant.phone || "the restaurant")}.</div>
-        <a class="btn secondary" href="/book/${code}">Book a table instead</a></div>`);
+        <a class="btn secondary" href="/book/${code}">Book a table instead</a></div>
+        <div id="po-saved"></div>`);
+      restoreOrder(code);
       return;
     }
     el.innerHTML = publicShell(d.restaurant, `
-      <div class="card"><h2>Order online</h2><div id="po-err"></div>
+      <div id="po-saved"></div>
+      <div class="card"><h2>Order online — pickup only</h2><div id="po-err"></div>
+        <p class="ok-box">🥡 <b>Pickup only — collect at the counter.</b> We do not deliver.
+        ${d.restaurant.access_hours_label ? "<br>Order time: " + esc(d.restaurant.access_hours_label) : ""}</p>
         <label>Your name</label><input id="po-name" placeholder="Name">
         <label>Phone (we call/WhatsApp to confirm)</label><input id="po-phone" inputmode="tel" maxlength="15" placeholder="10-digit mobile">
-        <label>Pickup or delivery?</label>
-        <select id="po-type" onchange="document.getElementById('po-addr-wrap').style.display=this.value==='delivery'?'block':'none'">
-          <option value="pickup">Pickup</option><option value="delivery">Delivery</option></select>
-        <div id="po-addr-wrap" style="display:none"><label>Delivery address</label>
-          <textarea id="po-address" rows="2"></textarea></div>
         <p class="small muted">We will call or WhatsApp you to confirm before cooking — please keep your phone reachable.
-        Pay at counter / on delivery after confirmation. Cash or UPI scan.</p>
+        Pay at the counter when you collect. Cash or UPI scan.</p>
       </div>
       <div class="card"><h2>Menu</h2>${menuPickerHTML()}</div>
       <div class="card spread cart-bar">
@@ -1487,16 +1603,12 @@ async function publicOrder(code) {
     if (draft) {
       if (draft.customer_name) $("#po-name").value = draft.customer_name;
       if (draft.phone) $("#po-phone").value = draft.phone;
-      if (draft.type) { $("#po-type").value = draft.type;
-        $("#po-addr-wrap").style.display = draft.type === "delivery" ? "block" : "none"; }
-      if (draft.address) $("#po-address").value = draft.address;
       if (Object.keys(cart).length) toast("Restored your in-progress order");
     }
-    refreshCartTotal();
+    refreshCartTotal(); restoreOrder(code);
     const saveForm = () => saveCartDraft({customer_name: $("#po-name").value,
-      phone: $("#po-phone").value, type: $("#po-type").value,
-      address: $("#po-address").value});
-    ["po-name","po-phone","po-type","po-address"].forEach(id => {
+      phone: $("#po-phone").value, type: "pickup"});
+    ["po-name","po-phone"].forEach(id => {
       const f = document.getElementById(id);
       if (f) { f.addEventListener("change", saveForm); f.addEventListener("input", saveForm); }
     });
@@ -1515,13 +1627,14 @@ async function submitPublicOrder(code) {
   const btn = $("#po-submit"); btn.disabled = true; btn.innerHTML = '<span class="spinner"></span> Placing…';
   try {
     const d = await api(`/api/public/${code}/order`, {method: "POST", body: {
-      customer_name: $("#po-name").value, phone,
-      type: $("#po-type").value, address: $("#po-address").value, items}}, "");
+      customer_name: $("#po-name").value, phone, type: "pickup", items}}, "");
     clearCartDraft(); cart = {};
+    saveCustomer(orderKey(code), {code: d.code, phone, token: d.token});
     $("#app").innerHTML = `<div class="auth-wrap"><div class="auth-card">
       <div class="center" style="color:var(--gold)">${icon("check")}</div><h1>Order received!</h1>
       <p>Your token number</p><div class="token-big">#${d.token}</div>
-      <p class="muted">${esc(d.code)} · Total ${inr(d.total)}<br>${esc(d.message)}</p>
+      <p class="muted">${esc(d.code)} · Total ${inr(d.total)}<br>${esc(d.message)}<br>
+      Saved on your phone — reopen the order page anytime to check status.</p>
       <div class="row" style="justify-content:center">
         <a class="btn ghost" href="/book/${code}">← Book a table</a>
         <a class="btn" href="/order/${code}">Order more</a></div></div></div>`;
@@ -1536,8 +1649,13 @@ async function publicBook(code) {
   try {
     const d = await api(`/api/public/${code}`, {}, "");
     const todayStr = new Date().toISOString().slice(0, 10);
+    const closedNow = d.restaurant.access_open_now === false;
     el.innerHTML = publicShell(d.restaurant, `
-      <div class="card"><h2>Book a table</h2><div id="pb-err"></div><div id="pb-ok"></div>
+      <div id="pb-saved"></div>
+      ${closedNow ? `<div class="card center"><div class="empty"><span class="big">${icon("clock")}</span>
+        <b>Table bookings are closed right now.</b><br>
+        We accept bookings ${esc(d.restaurant.access_hours_label || "")}. Please come back then.</div></div>` : ""}
+      <div class="card" ${closedNow ? 'style="display:none"' : ""}><h2>Book a table</h2><div id="pb-err"></div><div id="pb-ok"></div>
         <label>Your name</label><input id="pb-name">
         <label>Phone</label><input id="pb-phone" inputmode="tel" maxlength="15" placeholder="10-digit mobile">
         <div class="row">
@@ -1561,6 +1679,7 @@ async function publicBook(code) {
       <div class="row" style="justify-content:center;margin-top:1rem">
         <button class="btn ghost" onclick="if(history.length>1)history.back();else location.href='/order/${code}'">← Back</button>
         <a class="btn secondary" href="/order/${code}">Order online</a></div>`);
+    restoreBooking(code);
   } catch (e) {
     el.innerHTML = `<div class="auth-wrap"><div class="auth-card">
       <div class="logo-badge" style="margin:0 auto .8rem">SV</div>${errBox(e)}</div></div>`;
@@ -1574,11 +1693,17 @@ async function submitBooking(code) {
     const d = await api(`/api/public/${code}/reserve`, {method: "POST", body: {
       name: $("#pb-name").value, phone, rdate: $("#pb-date").value,
       rtime: $("#pb-time").value, guests: Number($("#pb-guests").value),
+      allow_another: allowAnotherBooking,
       table_id: $("#pb-table").value ? Number($("#pb-table").value) : null}}, "");
-    $("#pb-ok").innerHTML = `<div class="ok-box"> Booked! Table ${esc(d.table)} on ${esc(d.rdate)}
-      at ${esc(d.rtime)} for ${d.guests} guests.<br>Your booking code: <b>${esc(d.code)}</b> — save it.
+    allowAnotherBooking = false;
+    saveBooking(code, {code: d.code, phone});
+    $("#pb-ok").innerHTML = `<div class="ok-box">${d.duplicate
+      ? "⚠️ " + esc(d.message)
+      : `✅ Booked! Table ${esc(d.table)} on ${esc(d.rdate)} at ${esc(d.rtime)} for ${d.guests} guests.`}
+      <br>Your booking code: <b>${esc(d.code)}</b> — saved on your phone, refresh anytime to see status.
       <br><a href="/order/${code}">← Back to order page</a></div>`;
     $("#pb-err").innerHTML = "";
+    restoreBooking(code);
   } catch (e) { $("#pb-err").innerHTML = errBox(e); }
 }
 async function lookupBooking(code) {
@@ -1588,6 +1713,7 @@ async function lookupBooking(code) {
   try {
     const ph = $("#pb-lookup-phone").value.trim();
     const r = await api(`/api/public/${code}/reservation/${rcode}?phone=${encodeURIComponent(ph)}`, {}, "");
+    if (r.status === "booked") saveBooking(code, {code: r.code, phone: ph});
     box.innerHTML = `<div class="card"><div class="spread"><b>${esc(r.name)}</b>${statusBadge(r.status)}</div>
       <div class="small muted">${esc(r.code)} · ${esc(r.rdate)} ${esc(r.rtime)} · ${r.guests} guests
       · Table ${esc(r.table_name || "-")}</div>
@@ -1597,10 +1723,17 @@ async function lookupBooking(code) {
 }
 async function cancelBooking(code, rcode) {
   if (!confirm("Cancel this booking?")) return;
+  const mine = savedBookings(code).find(b => b.code === rcode);
+  const ph = ($("#pb-lookup-phone") && $("#pb-lookup-phone").value.trim()) || (mine && mine.phone) || "";
   try {
     await api(`/api/public/${code}/reservation/${rcode}/cancel`,
-      {method: "POST", body: {phone: $("#pb-lookup-phone").value.trim()}}, "");
-    toast("Booking cancelled"); lookupBooking(code);
+      {method: "POST", body: {phone: ph}}, "");
+    const keep = savedBookings(code).filter(b => b.code !== rcode);
+    if (keep.length) saveCustomer(bookingKey(code), keep); else clearCustomer(bookingKey(code));
+    toast("Booking cancelled — you can book again");
+    const ok = $("#pb-ok"), sv = $("#pb-saved"), lk = $("#pb-lookup");
+    if (ok) ok.innerHTML = `<div class="ok-box">Booking ${esc(rcode)} cancelled. You can book a new table below.</div>`;
+    if (lk) lk.innerHTML = ""; restoreBooking(code);
   } catch (e) { toast(e.message); }
 }
 

@@ -937,3 +937,9 @@ th{color:var(--muted)}th,td{border-bottom-color:var(--line2)}
   .public-page .public-hero,.public-page .card,.public-page .food-art svg{animation:none!important}
   .public-page .menu-item:hover,.public-page .chip:hover{transform:none}
 }
+
+/* waking-up progress (cold start) */
+.wake-bar{width:220px;max-width:70vw;height:8px;border-radius:99px;background:rgba(0,0,0,.12);overflow:hidden;margin:.7rem auto}
+.wake-bar span{display:block;height:100%;width:40%;border-radius:99px;background:var(--sage,#7d9b76);animation:wake 1.4s ease-in-out infinite}
+@keyframes wake{0%{transform:translateX(-110%)}100%{transform:translateX(280%)}}
+@media (prefers-reduced-motion:reduce){.wake-bar span{animation:none;width:100%}}

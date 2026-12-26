@@ -8,6 +8,7 @@ import qrcode
 from fastapi import FastAPI, Request, HTTPException, Depends
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
+from fastapi.middleware.gzip import GZipMiddleware
 from pydantic import BaseModel, Field
 
 BASE = Path(__file__).parent
@@ -23,6 +24,7 @@ if not SPICE_SECRET:
 SESSION_DAYS = 30
 Path(DB).parent.mkdir(parents=True, exist_ok=True)  # e.g. /data volume on hosting
 app = FastAPI(title="Spice Villa's Kitchen", docs_url=None, redoc_url=None, openapi_url=None)
+app.add_middleware(GZipMiddleware, minimum_size=500)  # smaller payloads on slow connections
 
 # ---------- security middleware ----------
 @app.middleware("http")
@@ -42,6 +44,11 @@ async def security_middleware(req, call_next):
         "style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; "
         "connect-src 'self'; font-src 'self'; frame-ancestors 'none'; "
         "base-uri 'self'; form-action 'self'")
+    if req.url.path.startswith("/static/"):
+        # Aggressive but safe: SW is stale-while-revalidate, so updates still land.
+        resp.headers["Cache-Control"] = "public, max-age=86400, stale-while-revalidate=604800"
+    elif req.url.path in ("/",) or req.url.path.startswith(("/order/", "/book/", "/display/", "/owner")):
+        resp.headers["Cache-Control"] = "no-cache"
     if req.url.path.startswith("/api/"):
         resp.headers["Cache-Control"] = "no-store"
         # Sliding session refresh: if the signed token is >1 day old, hand back
@@ -154,7 +161,8 @@ SCHEMA = """
 CREATE TABLE IF NOT EXISTS owners(id INTEGER PRIMARY KEY, username TEXT UNIQUE, pass_hash TEXT, must_change INT DEFAULT 1, recovery_hash TEXT DEFAULT '', token_version INT DEFAULT 0);
 CREATE TABLE IF NOT EXISTS restaurants(id INTEGER PRIMARY KEY, code TEXT UNIQUE, name TEXT, passcode_hash TEXT,
   location TEXT DEFAULT '', phone TEXT DEFAULT '', upi_id TEXT DEFAULT '', gst_percent REAL DEFAULT 5,
-  online_on INT DEFAULT 1, active INT DEFAULT 1, created TEXT);
+  online_on INT DEFAULT 1, active INT DEFAULT 1, created TEXT,
+  access_open TEXT DEFAULT '09:00', access_close TEXT DEFAULT '23:00');
 CREATE TABLE IF NOT EXISTS staff(id INTEGER PRIMARY KEY, restaurant_id INT, name TEXT, role TEXT, shift TEXT,
   pin_hash TEXT, must_change INT DEFAULT 1, failed INT DEFAULT 0, locked_until TEXT, active INT DEFAULT 1, token_version INT DEFAULT 0);
 CREATE TABLE IF NOT EXISTS menu_items(id INTEGER PRIMARY KEY, restaurant_id INT, name TEXT, category TEXT,
@@ -162,7 +170,8 @@ CREATE TABLE IF NOT EXISTS menu_items(id INTEGER PRIMARY KEY, restaurant_id INT,
 CREATE TABLE IF NOT EXISTS tables_(id INTEGER PRIMARY KEY, restaurant_id INT, name TEXT, seats INT DEFAULT 4, status TEXT DEFAULT 'free', active INT DEFAULT 1);
 CREATE TABLE IF NOT EXISTS orders(id INTEGER PRIMARY KEY, restaurant_id INT, code TEXT, token INT, type TEXT,
   table_id INT, waiter_id INT, customer_name TEXT DEFAULT '', phone TEXT DEFAULT '', address TEXT DEFAULT '',
-  status TEXT DEFAULT 'new', discount_percent REAL DEFAULT 0, created TEXT);
+  status TEXT DEFAULT 'new', discount_percent REAL DEFAULT 0, created TEXT,
+  partner_platform TEXT DEFAULT '', partner_order_id TEXT DEFAULT '', partner_amount REAL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS kitchen_tickets(id INTEGER PRIMARY KEY, restaurant_id INT, order_id INT,
   status TEXT DEFAULT 'pending', created TEXT);
 CREATE TABLE IF NOT EXISTS order_items(id INTEGER PRIMARY KEY, order_id INT, menu_item_id INT, name TEXT,
@@ -213,6 +222,17 @@ def seed():
     tcols = [r[1] for r in c.execute("PRAGMA table_info(tables_)")]
     if "active" not in tcols:
         c.execute("ALTER TABLE tables_ ADD COLUMN active INT DEFAULT 1")
+    rcols = [r[1] for r in c.execute("PRAGMA table_info(restaurants)")]
+    if "access_open" not in rcols:
+        c.execute("ALTER TABLE restaurants ADD COLUMN access_open TEXT DEFAULT '09:00'")
+    if "access_close" not in rcols:
+        c.execute("ALTER TABLE restaurants ADD COLUMN access_close TEXT DEFAULT '23:00'")
+    ocols = [r[1] for r in c.execute("PRAGMA table_info(orders)")]
+    for col, ddl in [("partner_platform", "TEXT DEFAULT ''"),
+                     ("partner_order_id", "TEXT DEFAULT ''"),
+                     ("partner_amount", "REAL DEFAULT 0")]:
+        if col not in ocols:
+            c.execute(f"ALTER TABLE orders ADD COLUMN {col} {ddl}")
     scols = [r[1] for r in c.execute("PRAGMA table_info(staff)")]
     if "token_version" not in scols:
         c.execute("ALTER TABLE staff ADD COLUMN token_version INT DEFAULT 0")
@@ -327,7 +347,42 @@ def restaurant_by_code(c, code):
     return r
 
 def pub_restaurant(r):
-    return {k: r[k] for k in ("id","code","name","location","phone","gst_percent","online_on","active")}
+    d = {k: r[k] for k in ("id","code","name","location","phone","gst_percent","online_on","active")}
+    d["access_open"] = r.get("access_open") or "09:00"
+    d["access_close"] = r.get("access_close") or "23:00"
+    d["access_open_now"] = access_open_now(r)
+    d["access_hours_label"] = access_hours_label(r)
+    return d
+
+def _mins(hhmm, default):
+    try:
+        h, m = str(hhmm).split(":"); h, m = int(h), int(m)
+        if 0 <= h <= 23 and 0 <= m <= 59: return h * 60 + m
+    except Exception: pass
+    return default
+
+def access_open_now(r, at=None):
+    """Customer access window (IST). Equal open/close = open 24 hours.
+    Close earlier than open = overnight window (e.g. 18:00-02:00)."""
+    o = _mins(r.get("access_open"), 9 * 60); cl = _mins(r.get("access_close"), 23 * 60)
+    if o == cl: return True
+    t = at or now_ist(); cur = t.hour * 60 + t.minute
+    return o <= cur < cl if o < cl else (cur >= o or cur < cl)
+
+def _fmt12(hhmm):
+    mins = _mins(hhmm, 0); h, m = divmod(mins, 60)
+    ap = "AM" if h < 12 else "PM"; h12 = h % 12 or 12
+    return f"{h12}:{m:02d} {ap}"
+
+def access_hours_label(r):
+    o = r.get("access_open") or "09:00"; cl = r.get("access_close") or "23:00"
+    if _mins(o, 0) == _mins(cl, 1): return "Open 24 hours"
+    return f"{_fmt12(o)} – {_fmt12(cl)} IST"
+
+def require_access_open(r, what="Online orders"):
+    if not access_open_now(r):
+        raise HTTPException(403, f"{what} are closed right now. "
+                            f"We accept them {access_hours_label(r)}. Please come back then.")
 
 # ---------- models ----------
 class OwnerLogin(BaseModel): username: str = Field(max_length=60); password: str = Field(max_length=200)
@@ -356,9 +411,14 @@ class PublicOrderIn(BaseModel):
     customer_name: str; phone: str; type: str = "pickup"; address: str = ""; items: list[ItemIn]
 class ReservationIn(BaseModel):
     name: str; phone: str; rdate: str; rtime: str; guests: int = 2; table_id: int | None = None
+    allow_another: bool = False  # explicit "Book another table" only; accidental dup still guarded
+class PartnerOrderIn(BaseModel):
+    platform: str; partner_order_id: str = ""; customer_name: str = ""; phone: str = ""
+    amount: float = 0; items: list[ItemIn] = []
 class SettingsIn(BaseModel):
     name: str = ""; location: str = ""; phone: str = ""; upi_id: str = ""
     gst_percent: float = 5; online_on: int = 1
+    access_open: str | None = None; access_close: str | None = None
 
 # ---------- serializers ----------
 def order_dict(c, o, role, detail=False):
@@ -823,6 +883,43 @@ def new_order(body: OrderIn, req: Request):
         c.rollback(); c.close(); raise
     d = order_dict(c, o, s["staff"]["role"]); c.commit(); c.close(); return d
 
+@app.post("/api/orders/partner")
+def partner_order(body: PartnerOrderIn, req: Request):
+    """Manual Zomato/Swiggy entry. No fake API: auto orders need partner
+    registration/approval with the platform; staff copy the order here so
+    kitchen + billing see it marked ZOMATO/SWIGGY."""
+    s = staff_auth(req); require(s, "Admin", "Manager", "Cashier"); c = s["_c"]
+    platform = body.platform.strip().lower()
+    if platform not in ("zomato", "swiggy"):
+        c.close(); raise HTTPException(400, "Choose Zomato or Swiggy")
+    pid = clean(body.partner_order_id, 60)
+    if pid and one(c.execute("SELECT id FROM orders WHERE restaurant_id=? AND partner_platform=? "
+                             "AND partner_order_id=? AND status NOT IN ('cancelled','rejected')",
+                             (s["rid"], platform, pid))):
+        c.close(); raise HTTPException(409, f"{platform.upper()} order {pid} is already entered")
+    if body.amount < 0 or body.amount > 1000000:
+        c.close(); raise HTTPException(400, "Enter a valid amount")
+    try:
+        phone = validate_phone(body.phone, required=False)
+        o = create_order(c, s["rid"], platform, None, None,
+                         body.customer_name or platform.upper() + " customer",
+                         phone, "", body.items, s["staff"]["name"])
+    except HTTPException:
+        c.rollback(); c.close(); raise
+    c.execute("UPDATE orders SET partner_platform=?, partner_order_id=?, partner_amount=? WHERE id=?",
+              (platform, pid, round(body.amount, 2), o["id"]))
+    if body.amount > 0:
+        # Amount already paid on the platform / collected: record it so the
+        # bill balance is right. Method shows as ZOMATO/SWIGGY in history.
+        c.execute("INSERT INTO payments(restaurant_id,order_id,amount,method,by_staff,created)"
+                  " VALUES(?,?,?,?,?,?)",
+                  (s["rid"], o["id"], round(body.amount, 2), platform,
+                   s["staff"]["name"], now()))
+    audit(c, s["rid"], s["staff"]["name"],
+          f"{platform.upper()} order {pid or o['code']} entered manually -> kitchen")
+    d = order_dict(c, get_order(c, s["rid"], o["id"]), s["staff"]["role"], detail=True)
+    c.commit(); c.close(); return d
+
 @app.get("/api/orders/{oid}")
 def one_order(oid: int, req: Request):
     s = staff_auth(req); require(s, "Admin", "Manager", "Cashier", "Waiter"); c = s["_c"]
@@ -1018,6 +1115,8 @@ def kitchen(req: Request):
         items = rows(c.execute("SELECT name,qty,note FROM order_items WHERE ticket_id=?", (t["id"],)))
         tbl = one(c.execute("SELECT name FROM tables_ WHERE id=?", (o["table_id"],))) if o["table_id"] else None
         out.append({**t, "order_code": o["code"], "token": o["token"], "type": o["type"],
+                    "partner_platform": o.get("partner_platform") or "",
+                    "partner_order_id": o.get("partner_order_id") or "",
                     "table_name": tbl["name"] if tbl else "", "items": items})
     c.close(); return out
 
@@ -1145,7 +1244,8 @@ def reports(req: Request, day: str = ""):
 # ---------- payment history (Admin + Cashier only) ----------
 PAY_METHODS = ("cash", "upi", "card")
 TYPE_LABELS = {"dinein": "Dine-in", "takeaway": "Takeaway",
-               "online-pickup": "Online · Pickup", "online-delivery": "Online · Delivery"}
+               "online-pickup": "Online · Pickup", "online-delivery": "Online · Delivery",
+               "zomato": "ZOMATO", "swiggy": "SWIGGY"}
 
 def payment_history(c, rid, date_from, date_to, method, q, show_phone=False):
     """Filtered payments with bill context + summary. Amount roles only (caller checks)."""
@@ -1255,10 +1355,17 @@ def put_settings(body: SettingsIn, req: Request):
         c.close(); raise HTTPException(400, "GST % must be 0-50")
     try: phone = validate_phone(body.phone, required=False)
     except HTTPException: c.close(); raise
-    c.execute("UPDATE restaurants SET name=?,location=?,phone=?,upi_id=?,gst_percent=?,online_on=? WHERE id=?",
+    ao = body.access_open if body.access_open is not None else (r.get("access_open") or "09:00")
+    ac = body.access_close if body.access_close is not None else (r.get("access_close") or "23:00")
+    for label, v in (("open", ao), ("close", ac)):
+        if not re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", str(v)):
+            c.close(); raise HTTPException(400, f"Access {label} time must be HH:MM (24-hour)")
+    c.execute("UPDATE restaurants SET name=?,location=?,phone=?,upi_id=?,gst_percent=?,online_on=?,"
+              "access_open=?,access_close=? WHERE id=?",
               (clean(body.name, 80) or r["name"], clean(body.location, 200), phone, upi,
-               body.gst_percent, body.online_on, s["rid"]))
-    audit(c, s["rid"], s["staff"]["name"], "Settings updated")
+               body.gst_percent, body.online_on, ao, ac, s["rid"]))
+    audit(c, s["rid"], s["staff"]["name"],
+          f"Settings updated (customer access {ao}-{ac} IST)")
     c.commit(); c.close(); return {"ok": True}
 
 @app.post("/api/settings/online/{state}")
@@ -1305,6 +1412,8 @@ def public_order(code: str, body: PublicOrderIn, req: Request):
     c = db(); r = restaurant_by_code(c, code)
     if not r["online_on"]:
         c.close(); raise HTTPException(403, "Online orders are currently closed")
+    try: require_access_open(r, "Online orders")
+    except HTTPException: c.close(); raise
     if not body.customer_name.strip():
         c.close(); raise HTTPException(400, "Enter your name")
     try: phone = validate_phone(body.phone)
@@ -1312,13 +1421,14 @@ def public_order(code: str, body: PublicOrderIn, req: Request):
     flag = one(c.execute("SELECT blocked FROM customer_flags WHERE restaurant_id=? AND phone=?", (r["id"], phone)))
     if flag and flag["blocked"]:
         c.close(); raise HTTPException(403, "Online ordering is not available for this number. Please call the restaurant to order.")
-    if body.type not in ("pickup", "delivery"):
-        c.close(); raise HTTPException(400, "Choose pickup or delivery")
-    if body.type == "delivery" and not body.address.strip():
-        c.close(); raise HTTPException(400, "Enter delivery address")
+    if body.type == "delivery":
+        c.close(); raise HTTPException(400, "Pickup only — we do not deliver. "
+                                       "Please collect your order at the counter.")
+    if body.type != "pickup":
+        c.close(); raise HTTPException(400, "Pickup only — collect at the counter")
     try:
-        o = create_order(c, r["id"], "online-" + body.type, None, None,
-                         body.customer_name.strip(), phone, body.address, body.items,
+        o = create_order(c, r["id"], "online-pickup", None, None,
+                         body.customer_name.strip(), phone, "", body.items,
                          "online customer", defer_kitchen=True)
     except HTTPException:
         c.rollback(); c.close(); raise
@@ -1326,7 +1436,19 @@ def public_order(code: str, body: PublicOrderIn, req: Request):
     return {"code": d["code"], "token": d["token"], "total": d["total"],
             "status": "pending_confirmation",
             "message": "Order received! We will call or WhatsApp you to confirm before cooking. "
-                       "Please keep your phone reachable. Pay at counter / on delivery after confirmation."}
+                       "Please keep your phone reachable. Pickup only — collect at the counter and pay there after confirmation."}
+
+@app.get("/api/public/{code}/order/{ocode}")
+def public_order_lookup(code: str, ocode: str, req: Request, phone: str = ""):
+    rate_limit(req, "pub-lookup:" + code.upper(), 30, window=600)
+    c = db(); r = restaurant_by_code(c, code)
+    o = one(c.execute("SELECT * FROM orders WHERE restaurant_id=? AND code=? AND type LIKE 'online%'",
+                      (r["id"], ocode.upper())))
+    if not o or re.sub(r"\D", "", phone)[-10:] != re.sub(r"\D", "", o["phone"] or "")[-10:]:
+        c.close(); raise HTTPException(404, "Order not found. Check your order code and phone number.")
+    d = order_dict(c, o, "Admin"); c.close()
+    return {"code": d["code"], "token": d["token"], "status": d["status"],
+            "total": d["total"], "type": d["type"], "created": d["created"]}
 
 @app.post("/api/public/{code}/reserve")
 def public_reserve(code: str, body: ReservationIn, req: Request):
@@ -1336,8 +1458,24 @@ def public_reserve(code: str, body: ReservationIn, req: Request):
         c.close(); raise HTTPException(400, "Enter your name")
     try: phone = validate_phone(body.phone)
     except HTTPException: c.close(); raise
+    try: require_access_open(r, "Table bookings")
+    except HTTPException: c.close(); raise
     if body.rdate < today():
         c.close(); raise HTTPException(400, "Choose today or a future date")
+    # one active/upcoming booking per phone: return existing instead of holding a 2nd table
+    existing = one(c.execute(
+        "SELECT r.*, t.name table_name FROM reservations r LEFT JOIN tables_ t ON t.id=r.table_id "
+        "WHERE r.restaurant_id=? AND r.phone=? AND r.status IN ('booked','seated') AND r.rdate>=? "
+        "ORDER BY r.rdate, r.rtime LIMIT 1", (r["id"], phone, today())))
+    if existing and not body.allow_another:
+        c.close()
+        return {"code": existing["code"], "table": existing["table_name"],
+                "rdate": existing["rdate"], "rtime": existing["rtime"],
+                "guests": existing["guests"], "status": existing["status"],
+                "duplicate": True,
+                "message": "You already have a booking with this phone number. "
+                           "We did not book a second table. Use 'Book another table' "
+                           "on your booking card if you really want one more."}
     table_id = body.table_id
     if table_id and not one(c.execute("SELECT id FROM tables_ WHERE id=? AND restaurant_id=? AND COALESCE(active,1)=1", (table_id, r["id"]))):
         c.close(); raise HTTPException(400, "Table not found")
@@ -1360,7 +1498,9 @@ def public_reserve(code: str, body: ReservationIn, req: Request):
                max(1, min(body.guests, 50)), table_id, now()))
     tname = c.execute("SELECT name FROM tables_ WHERE id=?", (table_id,)).fetchone()[0]
     c.commit(); c.close()
-    return {"code": code_, "table": tname, "rdate": body.rdate, "rtime": body.rtime, "guests": body.guests}
+    return {"code": code_, "table": tname, "rdate": body.rdate, "rtime": body.rtime,
+            "guests": body.guests, "status": "booked", "duplicate": False,
+            "message": "Booked! Your table is reserved."}
 
 @app.get("/api/public/{code}/reservation/{rcode}")
 def public_reservation_lookup(code: str, rcode: str, req: Request, phone: str = ""):

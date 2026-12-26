@@ -1,4 +1,4 @@
-const CACHE = "spice-villa-v16";
+const CACHE = "spice-villa-v18";
 const SHELL = ["/", "/static/style.css", "/static/app.js", "/static/manifest.webmanifest", "/static/img/restaurant-ambience.svg",
   "/static/icons/icon-192.png", "/static/icons/icon-512.png"];
 self.addEventListener("install", e => {
@@ -11,9 +11,22 @@ self.addEventListener("activate", e => {
 self.addEventListener("fetch", e => {
   const url = new URL(e.request.url);
   if (url.pathname.startsWith("/api/")) return; // live data always from network
-  e.respondWith(fetch(e.request).then(r => {
-    const copy = r.clone();
-    caches.open(CACHE).then(c => c.put(e.request, copy));
-    return r;
-  }).catch(() => caches.match(e.request).then(m => m || caches.match("/"))));
+  if (e.request.mode === "navigate") {
+    // Page shell: network first (fresh), cached shell instantly if host is waking/offline.
+    e.respondWith(fetch(e.request).then(r => {
+      const copy = r.clone();
+      caches.open(CACHE).then(c => c.put("/", copy));
+      return r;
+    }).catch(() => caches.match("/")));
+    return;
+  }
+  // Static assets: stale-while-revalidate — instant from cache, refresh in background.
+  e.respondWith(caches.match(e.request).then(cached => {
+    const network = fetch(e.request).then(r => {
+      const copy = r.clone();
+      caches.open(CACHE).then(c => c.put(e.request, copy));
+      return r;
+    }).catch(() => cached);
+    return cached || network;
+  }));
 });

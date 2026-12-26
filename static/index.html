@@ -8,10 +8,34 @@
 <link rel="manifest" href="/static/manifest.webmanifest">
 <link rel="icon" href="/static/icons/icon-192.png">
 <link rel="apple-touch-icon" href="/static/icons/icon-192.png">
+<link rel="preload" href="/static/app.js" as="script">
 <link rel="stylesheet" href="/static/style.css">
+<style>
+/* Critical inline CSS: first paint is instant even while the free host wakes */
+body{margin:0;font-family:system-ui,-apple-system,"Segoe UI",sans-serif;background:#f4f1e6;color:#2f352c}
+.loading-screen{min-height:100dvh;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:.9rem;text-align:center;padding:1rem}
+.logo-badge{width:64px;height:64px;border-radius:18px;background:#4a6b4a;color:#fff;display:flex;align-items:center;justify-content:center;font-family:Georgia,serif;font-size:1.5rem;font-weight:700}
+.brand-rule{border:0;border-top:2px solid #c9a86a;width:120px}
+.tagline{letter-spacing:.18em;text-transform:uppercase;font-size:.72rem;color:#7a7a68}
+.wake-bar{width:220px;max-width:70vw;height:8px;border-radius:99px;background:#e2dcc8;overflow:hidden;margin:.6rem auto}
+.wake-bar span{display:block;height:100%;width:40%;border-radius:99px;background:#7d9b76;animation:wake 1.4s ease-in-out infinite}
+@keyframes wake{0%{transform:translateX(-110%)}100%{transform:translateX(280%)}}
+@media (prefers-reduced-motion:reduce){.wake-bar span{animation:none;width:100%}}
+</style>
 </head>
 <body>
-<div id="app"><div class="loading-screen"><div class="logo-badge">SV</div><div class="center"><div style="font-family:Georgia,serif;font-size:1.4rem;color:#f2e9d8">Spice Villa's Kitchen</div><hr class="brand-rule"><div class="tagline">Smart Restaurant OS</div></div></div></div>
+<div id="app"><div class="loading-screen"><div class="logo-badge">SV</div><div><div style="font-family:Georgia,serif;font-size:1.4rem">Spice Villa's Kitchen</div><hr class="brand-rule"><div class="tagline">Smart Restaurant OS</div>
+<div class="wake-bar" role="progressbar" aria-label="Loading"><span></span></div>
+<div id="wake-msg" style="font-size:.92rem;color:#6b6b58">Waking up… first open can take a few seconds</div></div></div></div>
+<script>
+/* Honest progress while a sleeping free host cold-starts (can be ~30s). */
+(function(){var t=Date.now(),el=document.getElementById("wake-msg");
+var iv=setInterval(function(){if(!document.body.contains(el)){clearInterval(iv);return;}
+var sec=Math.round((Date.now()-t)/1000);
+el.textContent=sec<8?"Waking up… first open can take a few seconds":
+sec<25?"Still waking up… "+sec+"s — free hosting sleeps when idle, please wait":
+"Almost there… "+sec+"s — thanks for your patience";},1000);})();
+</script>
 <div id="toast"></div>
 <div id="modal-root"></div>
 <script src="/static/app.js"></script>

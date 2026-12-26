@@ -103,7 +103,8 @@ check("bill math discount+GST", abs(d["total"] - 737.10) < 0.01, str(d.get("tota
 s, d = call("POST", f"/api/orders/{oid}/display", {}, token=cashier)
 check("display needs UPI ID first", s == 400)
 s, st = call("GET", "/api/settings", token=admin)
-st.update({"upi_id": "spicevilla@okbank", "location": "Main Road, Ongole"})
+st.update({"upi_id": "spicevilla@okbank", "location": "Main Road, Ongole",
+           "access_open": "00:00", "access_close": "00:00"})  # 24h: tests are time-independent
 s, d = call("PUT", "/api/settings", st, token=admin); check("admin saves UPI+location", s == 200)
 s, d = call("POST", f"/api/orders/{oid}/display", {}, token=cashier)
 check("QR payload has exact amount", s == 200 and "am=737.10" in d["qr_payload"]
@@ -128,8 +129,12 @@ s, d = call("POST", "/api/public/SPICE/order", {"customer_name": "Test", "phone"
 check("online OFF rejects order", s == 403, str(d))
 call("POST", "/api/settings/online/1", {}, token=admin)
 s, d = call("POST", "/api/public/SPICE/order", {"customer_name": "Test", "phone": "9845098765",
-    "type": "delivery", "address": "Some street", "items": [{"menu_item_id": biryani["id"], "qty": 2}]})
-check("online ON accepts, token given", s == 200 and d["token"] >= 1 and d["total"] > 0, str(d))
+    "type": "delivery", "address": "Some street", "items": [{"menu_item_id": biryani["id"], "qty": 1}]})
+check("delivery rejected (pickup only)", s == 400 and "Pickup only" in str(d), str(d))
+s, d = call("POST", "/api/public/SPICE/order", {"customer_name": "Test", "phone": "9845098765",
+    "type": "pickup", "items": [{"menu_item_id": biryani["id"], "qty": 2}]})
+check("online ON accepts pickup, token given", s == 200 and d["token"] >= 1 and d["total"] > 0
+      and "collect at the counter" in d["message"], str(d))
 
 print("== reservations ==")
 s, r1 = call("POST", "/api/public/SPICE/reserve", {"name": "A", "phone": "9845098765",
@@ -145,8 +150,26 @@ check("booking lookup wrong phone blocked", s == 404)
 s, d = call("GET", f"/api/public/SPICE/reservation/{r1['code']}?phone=9845098765")
 check("booking lookup works with code+phone, phone masked",
       s == 200 and d["status"] == "booked" and "984509" not in d["phone"] and d["phone"].endswith("8765"), str(d))
+# duplicate booking same phone -> existing returned, no second table held
+s, dup = call("POST", "/api/public/SPICE/reserve", {"name": "A", "phone": "+91 98450 98765",
+    "rdate": "2099-01-03", "rtime": "20:00", "guests": 4})
+check("duplicate booking returns existing", s == 200 and dup.get("duplicate") is True
+      and dup["code"] == r1["code"], str(dup))
 s, d = call("POST", f"/api/public/SPICE/reservation/{r1['code']}/cancel", {"phone": "9845098765"})
 check("booking cancel works", s == 200)
+s, r2 = call("POST", "/api/public/SPICE/reserve", {"name": "A", "phone": "9845098765",
+    "rdate": "2099-01-03", "rtime": "20:00", "guests": 4})
+check("rebook after cancel allowed", s == 200 and r2["code"] != r1["code"]
+      and r2.get("duplicate") is False, str(r2))
+call("POST", f"/api/public/SPICE/reservation/{r2['code']}/cancel", {"phone": "9845098765"})
+# online order status lookup (refresh restore)
+s, oo = call("POST", "/api/public/SPICE/order", {"customer_name": "Restore Me",
+    "phone": "9845098765", "type": "pickup", "items": [{"menu_item_id": paneer["id"], "qty": 1}]})
+s, d = call("GET", f"/api/public/SPICE/order/{oo['code']}?phone=9845098765")
+check("order status lookup works", s == 200 and d["token"] == oo["token"]
+      and d["status"] == "pending_confirmation", str(d))
+s, d = call("GET", f"/api/public/SPICE/order/{oo['code']}?phone=9000000000")
+check("order lookup wrong phone blocked", s == 404)
 
 print("== phone validation + online confirmation / no-show ==")
 for bad in ["11111111111", "1111111111", "1234567890", "9876543210", "5845098765", "98450", "1212121212"]:
@@ -516,6 +539,72 @@ check("manager deletes menu item", s == 200 and all(m["id"] != dosa for m in men
 s, d = call("GET", "/api/audit", token=admin)
 audit_text = json.dumps(d)
 check("table/menu edits audit-logged", "Table added" in audit_text and "Menu item deleted" in audit_text, audit_text[:300])
+
+print("== book another table / partner orders / access hours ==")
+s, ba = call("POST", "/api/public/SPICE/reserve", {"name": "Another", "phone": "9845012345",
+    "rdate": "2099-02-01", "rtime": "19:30", "guests": 2})
+check("first booking for book-another", s == 200 and ba.get("duplicate") is False, str(ba))
+s, dup2 = call("POST", "/api/public/SPICE/reserve", {"name": "Another", "phone": "9845012345",
+    "rdate": "2099-02-01", "rtime": "20:30", "guests": 2})
+check("accidental duplicate still returns existing", s == 200 and dup2.get("duplicate") is True
+      and dup2["code"] == ba["code"], str(dup2))
+s, bb = call("POST", "/api/public/SPICE/reserve", {"name": "Another", "phone": "9845012345",
+    "rdate": "2099-02-01", "rtime": "20:30", "guests": 2, "allow_another": True})
+check("Book another table creates intentional 2nd booking", s == 200
+      and bb.get("duplicate") is False and bb["code"] != ba["code"], str(bb))
+s, look = call("GET", f"/api/public/SPICE/reservation/{bb['code']}?phone=9845012345")
+check("second booking status lookup works", s == 200 and look["status"] == "booked", str(look))
+
+s, po = call("POST", "/api/orders/partner", {"platform": "zomato", "partner_order_id": "ZOM-TEST-1",
+    "customer_name": "Zomato Guest", "amount": 483,
+    "items": [{"menu_item_id": biryani["id"], "qty": 1}]}, token=admin)
+check("manual Zomato order created+marked", s == 200 and po["type"] == "zomato"
+      and po["partner_platform"] == "zomato" and po["partner_order_id"] == "ZOM-TEST-1", str(po)[:200])
+check("partner amount recorded, balance settled", abs(po["paid"] - 483) < 0.01
+      and abs(po["balance"]) < 0.01, str({k: po.get(k) for k in ("total","paid","balance")}))
+s, tix = call("GET", "/api/kitchen", token=kitchen)
+check("partner order kitchen ticket marked", any(t["order_id"] == po["id"]
+      and t.get("partner_platform") == "zomato" for t in tix), str(tix)[:200])
+s, d = call("POST", "/api/orders/partner", {"platform": "zomato", "partner_order_id": "ZOM-TEST-1",
+    "items": [{"menu_item_id": biryani["id"], "qty": 1}]}, token=admin)
+check("duplicate partner order ID rejected", s == 409, str(d))
+s, so = call("POST", "/api/orders/partner", {"platform": "swiggy", "partner_order_id": "SWG-TEST-1",
+    "items": [{"menu_item_id": paneer["id"], "qty": 1}]}, token=cashier)
+check("manual Swiggy order by cashier", s == 200 and so["type"] == "swiggy", str(so)[:200])
+s, d = call("POST", "/api/orders/partner", {"platform": "swiggy", "partner_order_id": "SWG-TEST-2",
+    "items": [{"menu_item_id": paneer["id"], "qty": 1}]}, token=waiter)
+check("waiter cannot add partner order", s == 403, str(d))
+s, d = call("POST", "/api/orders/partner", {"platform": "ubereats",
+    "items": [{"menu_item_id": paneer["id"], "qty": 1}]}, token=admin)
+check("unknown platform rejected", s == 400, str(d))
+
+import datetime as _dt
+_ist = _dt.datetime.now(_dt.timezone(_dt.timedelta(hours=5, minutes=30)))
+_open = f"{(_ist.hour + 2) % 24:02d}:00"; _close = f"{(_ist.hour + 3) % 24:02d}:00"
+s, st = call("GET", "/api/settings", token=admin)
+check("settings expose access hours", "access_open" in st and "access_close" in st, str(st))
+st.update({"access_open": _open, "access_close": _close})
+s, d = call("PUT", "/api/settings", st, token=admin)
+check("admin sets access window", s == 200, str(d))
+s, pub = call("GET", "/api/public/SPICE")
+check("public page shows closed outside access hours",
+      pub["restaurant"]["access_open_now"] is False
+      and pub["restaurant"]["access_hours_label"], str(pub["restaurant"]))
+s, d = call("POST", "/api/public/SPICE/order", {"customer_name": "Late", "phone": "9845098765",
+    "type": "pickup", "items": [{"menu_item_id": biryani["id"], "qty": 1}]})
+check("order rejected outside access hours", s == 403 and "closed" in str(d).lower(), str(d))
+s, d = call("POST", "/api/public/SPICE/reserve", {"name": "Late", "phone": "9845098767",
+    "rdate": "2099-03-01", "rtime": "19:30", "guests": 2})
+check("booking rejected outside access hours", s == 403 and "closed" in str(d).lower(), str(d))
+bad = dict(st); bad["access_open"] = "25:99"
+s, d = call("PUT", "/api/settings", bad, token=admin)
+check("invalid access time rejected", s == 400, str(d))
+s, st = call("GET", "/api/settings", token=admin)
+st.update({"access_open": "00:00", "access_close": "00:00"})
+call("PUT", "/api/settings", st, token=admin)
+s, pub = call("GET", "/api/public/SPICE")
+check("access restored (24h open)", pub["restaurant"]["access_open_now"] is True
+      and pub["restaurant"]["access_hours_label"] == "Open 24 hours", str(pub["restaurant"]))
 
 print("== forgot PIN / password recovery ==")
 # owner resets Admin PIN

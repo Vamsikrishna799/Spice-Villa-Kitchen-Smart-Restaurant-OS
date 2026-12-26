@@ -64,11 +64,25 @@ staff PINs under Staff → Edit.
    the customer and tap Confirm (or Reject). Mark **No-show** if the customer
    never comes; after 2 no-shows that number is blocked from online ordering
    (Admin can unblock in Settings → Flagged customers). Customer history
-   (past orders / no-shows) shows on the order for Admin/Cashier. Payment is
-   pay-at-counter / on-delivery (cash or UPI scan) after confirmation.
+   (past orders / no-shows) shows on the order for Admin/Cashier. **Pickup
+   only** — there is no delivery (no delivery staff); customers collect at
+   the counter and pay there (cash or UPI scan) after confirmation. The
+   customer's order/booking is saved on their phone, so refresh/reopen shows
+   live status again.
 6. **Bookings**: customers use `/book/SPICE` (double-booking is prevented,
-   booking code for lookup/cancel). Every screen has a Back button, including
-   the Book page.
+   booking code for lookup/cancel). One active booking per phone by default —
+   an accidental second booking returns the existing one instead of holding
+   another table; **Book another table** on the booking card intentionally
+   adds one more. Every screen has a Back button, including the Book page.
+   **Customer access time**: Admin sets open/close time in Settings
+   (default 9:00 AM–11:00 PM IST; same open & close = 24 hours). Outside
+   that window the customer order/book pages show closed with the timings,
+   and orders/bookings are rejected. Admin can update it anytime.
+   **Zomato/Swiggy**: automatic orders need partner registration and
+   approval from Zomato/Swiggy — there is no direct access to give. Until
+   then staff use New Order → *Zomato/Swiggy (manual entry)*: platform,
+   partner order ID, items and amount go straight to kitchen + billing,
+   clearly marked ZOMATO/SWIGGY (duplicate partner IDs are rejected).
 7. **Payment history** (Admin/Cashier): **Payments** screen lists every payment
    (date/time, order/token, table/type, customer, amount, method, received by,
    bill total, balance after, partial/paid-in-full status). Filter by
@@ -204,7 +218,13 @@ SPICE_DB=/tmp/test.db python3 tests_smoke.py   # 141 end-to-end checks
 
 - UPI QR payment is confirmed manually by the cashier (no payment gateway);
   automatic confirmation needs a gateway account (e.g. Razorpay) later.
-- Zomato/Swiggy are intentionally not connected.
+- Zomato/Swiggy are not auto-connected: that needs partner registration/
+  approval with each platform. Manual partner-order entry is built in.
+- **Free hosting sleeps:** on Render free the service spins down when idle,
+  so the first open after a break can take ~30 seconds (the app shows a
+  "Waking up…" screen instead of a blank page, and repeat opens are fast
+  from cache). This is a free-plan limit — the app does not use external
+  keep-alive pinging. A paid/always-on host or the counter PC removes it.
 - PWA install needs HTTPS hosting (or localhost) — plain LAN IP works in the
   browser but Chrome may not offer install.
 - One SQLite database suits a single/few restaurants well; for many
