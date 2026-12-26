@@ -1,4 +1,4 @@
-const CACHE = "spice-villa-v19";
+const CACHE = "spice-villa-v20";
 const SHELL = ["/", "/static/style.css", "/static/app.js", "/static/manifest.webmanifest", "/static/img/restaurant-ambience.svg",
   "/static/icons/icon-192.png", "/static/icons/icon-512.png"];
 self.addEventListener("install", e => {

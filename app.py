@@ -1579,6 +1579,14 @@ def health():
 @app.get("/")
 def index(): return FileResponse(BASE / "static" / "index.html")
 
+@app.get("/sw.js")
+def service_worker():
+    # Served from root so its scope covers "/" (a /static/ worker cannot
+    # control the app pages, breaking instant-open/PWA behaviour).
+    return FileResponse(BASE / "static" / "sw.js", media_type="application/javascript",
+                        headers={"Service-Worker-Allowed": "/",
+                                 "Cache-Control": "no-cache"})
+
 @app.get("/order/{code}")
 @app.get("/book/{code}")
 @app.get("/display/{code}")

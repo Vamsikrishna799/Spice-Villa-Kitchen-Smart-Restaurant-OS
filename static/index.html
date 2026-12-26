@@ -40,7 +40,7 @@ sec<25?"Still waking up… "+sec+"s — free hosting sleeps when idle, please wa
 <div id="modal-root"></div>
 <script src="/static/app.js"></script>
 <script>
-if ("serviceWorker" in navigator) navigator.serviceWorker.register("/static/sw.js").catch(()=>{});
+if ("serviceWorker" in navigator) navigator.serviceWorker.register("/sw.js").catch(()=>{});
 let deferredInstall=null;
 window.addEventListener("beforeinstallprompt",e=>{e.preventDefault();deferredInstall=e;
   const b=document.getElementById("install-btn"); if(b) b.style.display="inline-flex";});
