@@ -19,7 +19,11 @@ function markServerWarm() {
   if (_serverWarm) return; _serverWarm = true;
   try { sessionStorage.setItem("sv_server_warm", "1"); } catch {}
 }
-let _reconnectShown = false;
+/* Reconnect banner: ONLY after a sustained outage — at least 3 failed
+   attempts spanning more than 8 seconds with no success in between.
+   A single slow/failed request (common on free hosting) must never flash
+   the banner. Any successful response resets the streak and hides it. */
+let _connFailCount = 0, _connFailSince = 0;
 function reconnectBanner(show) {
   let el = document.getElementById("reconnect-bar");
   if (show && !el) {
@@ -30,6 +34,16 @@ function reconnectBanner(show) {
     el.textContent = "Reconnecting… please wait, your work is safe on this device.";
     document.body.appendChild(el);
   } else if (!show && el) el.remove();
+}
+function connFailed() {
+  const now = Date.now();
+  if (!_connFailCount) _connFailSince = now;
+  _connFailCount++;
+  if (_connFailCount >= 3 && now - _connFailSince >= 8000) reconnectBanner(true);
+}
+function connOk() {
+  _connFailCount = 0; _connFailSince = 0;
+  reconnectBanner(false);
 }
 function rememberDevice(code, restaurant, staff) {
   try { localStorage.setItem("sv_device", JSON.stringify({
@@ -52,7 +66,19 @@ function sessionGone() {
     pinPad(dev.code, {name: dev.restaurantName || ""}, dev.staff, true);
   } else landing(dev ? dev.code : "");
 }
-async function api(path, opts = {}, token) {
+const _inflightGets = new Map();
+function api(path, opts = {}, token) {
+  const method = (opts.method || "GET").toUpperCase();
+  if (method === "GET") {  // dedupe identical concurrent reads (polling + screen)
+    const key = path + "|" + (token || (S && S.token) || "");
+    if (_inflightGets.has(key)) return _inflightGets.get(key);
+    const p = apiInner(path, opts, token).finally(() => _inflightGets.delete(key));
+    _inflightGets.set(key, p);
+    return p;
+  }
+  return apiInner(path, opts, token);
+}
+async function apiInner(path, opts = {}, token) {
   const headers = {"Content-Type": "application/json"};
   const tok = token || (S && S.token);
   if (tok) headers.Authorization = "Bearer " + tok;
@@ -65,24 +91,28 @@ async function api(path, opts = {}, token) {
   for (let attempt = 0; attempt <= delays.length; attempt++) {
     let r;
     try {
-      r = await fetch(path, {...opts, headers,
-        body: opts.body ? JSON.stringify(opts.body) : undefined});
+      const ctl = new AbortController();
+      const killer = setTimeout(() => ctl.abort(), 20000);  // generous: free-host latency
+      try {
+        r = await fetch(path, {...opts, headers, signal: ctl.signal,
+          body: opts.body ? JSON.stringify(opts.body) : undefined});
+      } finally { clearTimeout(killer); }
     } catch (e) {
       lastErr = e;
       if (attempt < delays.length && (method === "GET" || attempt < 2)) {
-        reconnectBanner(true);
+        connFailed();
         await new Promise(res => setTimeout(res, delays[attempt]));
         continue;
       }
-      reconnectBanner(false);
+      connFailed();
       throw new Error("Connection problem. Check internet and try again — your cart is saved on this device.");
     }
     if ([502, 503, 504].includes(r.status) && attempt < delays.length) {
-      reconnectBanner(true);
+      connFailed();
       await new Promise(res => setTimeout(res, delays[attempt]));
       continue;
     }
-    reconnectBanner(false);
+    connOk();
     markServerWarm();  // server answered: awake for the rest of this session
     // Sliding refresh: server may hand back a fresh token.
     const fresh = r.headers.get("X-New-Token");
@@ -102,7 +132,7 @@ async function api(path, opts = {}, token) {
     }
     return data;
   }
-  reconnectBanner(false);
+  connFailed();
   throw lastErr || new Error("Connection problem. Try again.");
 }
 const GET = p => api(p);
@@ -1098,7 +1128,13 @@ async function scrKitchen(el) {
           ${t.status === "ready" ? `<button class="btn small secondary" onclick="ticketStatus(${t.id},'done')">Served / Done</button>` : ""}
         </div></div>`).join("")}</div>`
     : `<div class="empty"><span class="big">${icon("kitchen")}</span>No kitchen tickets. All caught up!</div>`}`;
-  pollTimer = setInterval(() => { if (currentScreen === "kitchen") scrKitchen(el).catch(() => {}); }, 15000);
+  clearInterval(pollTimer);
+  let kitchenBusy = false;
+  pollTimer = setInterval(async () => {
+    if (currentScreen !== "kitchen" || kitchenBusy || document.hidden) return;
+    kitchenBusy = true;
+    try { await scrKitchen(el); } catch {} finally { kitchenBusy = false; }
+  }, 15000);
 }
 async function ticketStatus(tid, status) {
   try { await POST(`/api/kitchen/${tid}/status`, {status});
@@ -1859,7 +1895,13 @@ async function displayScreen(code) {
     }
   }
   await draw();
-  pollTimer = setInterval(draw, 3000);
+  clearInterval(pollTimer);
+  let displayBusy = false;
+  pollTimer = setInterval(async () => {
+    if (displayBusy || document.hidden) return;
+    displayBusy = true;
+    try { await draw(); } catch {} finally { displayBusy = false; }
+  }, 5000);
 }
 
 /* ================= owner panel ================= */
