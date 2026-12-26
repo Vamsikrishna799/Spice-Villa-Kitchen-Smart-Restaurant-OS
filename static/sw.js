@@ -1,4 +1,4 @@
-const VERSION = "v28";
+const VERSION = "v29";
 const CACHE = "spice-villa-" + VERSION;
 const SHELL = ["/", "/static/style.css?v=" + VERSION, "/static/app.js?v=" + VERSION,
   "/static/manifest.webmanifest", "/static/img/restaurant-ambience.svg",
@@ -46,7 +46,7 @@ self.addEventListener("fetch", e => {
     }));
     return;
   }
-  // Static assets are versioned (?v=v28) in index.html, so a new release
+  // Static assets are versioned (?v=v29) in index.html, so a new release
   // uses new URLs; stale-while-revalidate keeps repeat loads instant.
   e.respondWith(caches.match(e.request).then(cached => {
     const network = fetch(e.request).then(r => {

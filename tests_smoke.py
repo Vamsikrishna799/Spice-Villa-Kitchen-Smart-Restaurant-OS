@@ -783,19 +783,19 @@ check("merge audit-logged", any("Backup merged" in a["action"] for a in aud), st
 print("== service worker auto-update / cache-busting ==")
 import urllib.request as _u
 _idx = _u.urlopen(BASE + "/").read().decode()
-check("index references versioned assets", "/static/app.js?v=v28" in _idx and "/static/style.css?v=v28" in _idx)
+check("index references versioned assets", "/static/app.js?v=v29" in _idx and "/static/style.css?v=v29" in _idx)
 check("index reloads once on SW controllerchange", "controllerchange" in _idx and "sv-sw-reloaded" in _idx)
-_sw = _u.urlopen(BASE + "/sw.js?v=v28")
+_sw = _u.urlopen(BASE + "/sw.js?v=v29")
 _swt = _sw.read().decode()
-check("sw is v28 with skipWaiting+claim+forced tab reload",
-      'VERSION = "v28"' in _swt and "skipWaiting" in _swt and "clients.claim" in _swt and "navigate" in _swt)
+check("sw is v29 with skipWaiting+claim+forced tab reload",
+      'VERSION = "v29"' in _swt and "skipWaiting" in _swt and "clients.claim" in _swt and "navigate" in _swt)
 check("sw served no-store", "no-store" in (_sw.headers.get("Cache-Control") or ""))
-_ver = _u.urlopen(BASE + "/static/app.js?v=v28")
+_ver = _u.urlopen(BASE + "/static/app.js?v=v29")
 check("versioned asset immutable", "immutable" in (_ver.headers.get("Cache-Control") or ""))
 _unver = _u.urlopen(BASE + "/static/app.js")
 check("unversioned asset revalidates", "no-cache" in (_unver.headers.get("Cache-Control") or ""))
 
-_appjs = _u.urlopen(BASE + "/static/app.js?v=v28").read().decode()
+_appjs = _u.urlopen(BASE + "/static/app.js?v=v29").read().decode()
 check("no pencil edit marks", "\u270f" not in _appjs and "table-actions" in _appjs)
 check("waking gated by session warm flag + 1.5s delay",
       "sv_server_warm" in _appjs and "markServerWarm" in _appjs and "1500" in _appjs)
@@ -821,9 +821,9 @@ check("stale-while-revalidate data cache", "_dataCache" in _appjs and "_cacheMar
 check("no loading spinner on screen revisit", "_visitedScreens" in _appjs
       and "if (!_visitedScreens.has(screen)) loading(el)" in _appjs)
 check("common screens prefetched role-wise", "prefetchScreens" in _appjs and "_prefetchedFor" in _appjs)
-_css = _u.urlopen(BASE + "/static/style.css?v=v28").read().decode()
-check("cart bar fixed always-visible big count+total",
-      ".cart-bar{position:fixed" in _css and ".cart-amount{font-size:1.7rem" in _css
+_css = _u.urlopen(BASE + "/static/style.css?v=v29").read().decode()
+check("cart bar subtle sticky readable count+total",
+      "cart bar: subtle sticky" in _css and ".cart-amount{font-size:1.1rem" in _css
       and "cart-count" in _appjs and "has-items" in _appjs)
 check("background refresh never disturbs typing/forms",
       "_scheduleScreenRefresh" in _appjs and '"neworder", "settings", "payments"' in _appjs)

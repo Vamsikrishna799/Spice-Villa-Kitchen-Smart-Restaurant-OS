@@ -959,24 +959,17 @@ th{color:var(--muted)}th,td{border-bottom-color:var(--line2)}
 .shell.sidebar-collapsed .sidebar{margin-left:-248px;opacity:0;pointer-events:none}
 @media(max-width:860px){.sidebar-toggle{display:none}}
 
-/* cart bar: fixed, always visible, big clear count + total */
-.cart-bar{position:fixed;left:50%;transform:translateX(-50%);bottom:16px;z-index:70;
-  width:min(920px,calc(100vw - 320px));margin:0;
-  display:flex;align-items:center;justify-content:space-between;gap:1rem;
-  padding:.85rem 1.1rem;border-radius:18px;
-  box-shadow:0 14px 36px rgba(30,40,25,.35)}
-#screen:has(.cart-bar),.public-page:has(.cart-bar){padding-bottom:120px}
-#cart-total{display:flex;align-items:baseline;gap:.7rem;flex-wrap:wrap;line-height:1.1}
-.cart-count{font-size:1.25rem;font-weight:800;letter-spacing:.01em}
-.cart-amount{font-size:1.7rem;font-weight:900;color:#f2c14e}
-.cart-sub{font-size:.85rem;opacity:.85;font-weight:600}
-.cart-bar.has-items{outline:2px solid rgba(242,193,78,.55)}
-.cart-bar .btn{font-size:1.05rem;padding:.8rem 1.3rem;flex:none}
-@media(max-width:860px){
-  .cart-bar{width:calc(100vw - 20px);bottom:84px;padding:.75rem .9rem}
-  .cart-count{font-size:1.1rem}.cart-amount{font-size:1.45rem}
-  .cart-bar .btn{font-size:1rem;padding:.75rem 1rem}
-}
-
-.public-page .cart-bar{width:min(920px,94vw)}
-@media(max-width:860px){.public-page .cart-bar{width:calc(100vw - 20px);bottom:14px}}
+/* cart bar: subtle sticky bar, readable count + total */
+.cart-bar{position:sticky;bottom:14px;z-index:40;left:auto;transform:none;width:auto;
+  display:flex;align-items:center;justify-content:space-between;gap:.8rem;
+  padding:.65rem .9rem;border-radius:14px;outline:none}
+#screen:has(.cart-bar),.public-page:has(.cart-bar){padding-bottom:24px}
+#cart-total{display:flex;align-items:baseline;gap:.5rem;flex-wrap:wrap;line-height:1.2}
+.cart-count{font-size:1rem;font-weight:700}
+.cart-amount{font-size:1.1rem;font-weight:800;color:inherit}
+.cart-sub{font-size:.8rem;opacity:.8}
+.cart-bar.has-items{outline:none}
+.cart-bar .btn{font-size:.95rem;padding:.55rem 1rem;flex:none}
+@media(max-width:860px){.cart-bar{bottom:86px;padding:.6rem .8rem}}
+.public-page .cart-bar{width:auto}
+@media(max-width:860px){.public-page .cart-bar{bottom:14px}}
