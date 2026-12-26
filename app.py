@@ -193,6 +193,16 @@ CREATE TABLE IF NOT EXISTS sessions(token TEXT PRIMARY KEY, kind TEXT, owner_id 
 CREATE TABLE IF NOT EXISTS customer_flags(restaurant_id INT, phone TEXT, no_shows INT DEFAULT 0,
   blocked INT DEFAULT 0, updated TEXT, PRIMARY KEY(restaurant_id, phone));
 CREATE TABLE IF NOT EXISTS revoked_tokens(jti TEXT PRIMARY KEY, expires TEXT);
+CREATE INDEX IF NOT EXISTS idx_orders_r_status ON orders(restaurant_id,status);
+CREATE INDEX IF NOT EXISTS idx_orders_r_created ON orders(restaurant_id,created);
+CREATE INDEX IF NOT EXISTS idx_tickets_r_status ON kitchen_tickets(restaurant_id,status);
+CREATE INDEX IF NOT EXISTS idx_payments_r_created ON payments(restaurant_id,created);
+CREATE INDEX IF NOT EXISTS idx_res_r_date ON reservations(restaurant_id,rdate,status);
+CREATE INDEX IF NOT EXISTS idx_items_order ON order_items(order_id);
+CREATE INDEX IF NOT EXISTS idx_notif_staff ON notifications(staff_id,is_read);
+CREATE INDEX IF NOT EXISTS idx_menu_r ON menu_items(restaurant_id,category,name);
+CREATE INDEX IF NOT EXISTS idx_staff_r ON staff(restaurant_id,active);
+
 """
 
 MENU = [

@@ -515,8 +515,24 @@ async function showNotifications() {
 }
 
 /* ================= screens ================= */
+let _dashCache = null, _dashAt = 0, _dashPromise = null;
+function getDashboard(force) {
+  if (!force && _dashCache && Date.now() - _dashAt < 8000) return Promise.resolve(_dashCache);
+  if (_dashPromise) return _dashPromise;
+  _dashPromise = GET("/api/dashboard").then(d => {
+    _dashCache = d; _dashAt = Date.now(); _dashPromise = null;
+    try { localStorage.setItem("sv_dash", JSON.stringify(d)); } catch {}
+    return d;
+  }).catch(e => { _dashPromise = null; throw e; });
+  return _dashPromise;
+}
 async function scrDashboard(el) {
-  const d = await GET("/api/dashboard");
+  // Instant paint from last-known dashboard, then refresh quietly.
+  let cached = _dashCache;
+  if (!cached) { try { cached = JSON.parse(localStorage.getItem("sv_dash") || "null"); } catch {} }
+  if (cached && cached.name === S.staff.name) { renderDashboard(el, cached); getDashboard(true).then(d => { if (currentScreen === "dashboard") renderDashboard(el, d); }).catch(() => {}); return; }
+  renderDashboard(el, await getDashboard()); }
+function renderDashboard(el, d) {
   const role = S.staff.role;
   const canKitchen = ["Admin", "Manager", "Kitchen"].includes(role);
   const canBookings = ["Admin", "Manager", "Cashier"].includes(role);
@@ -576,7 +592,7 @@ async function toggleOnline(on) {
 
 let orderFilter = "";
 async function updateOnlineBadge() {
-  try { const d = await GET("/api/dashboard"); const b = $("#online-badge");
+  try { const d = await getDashboard(); const b = $("#online-badge");
     if (b && d.pending_confirmation) { b.textContent = d.pending_confirmation; b.style.display = ""; }
   } catch {}
 }
