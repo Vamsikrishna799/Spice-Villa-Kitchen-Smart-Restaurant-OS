@@ -46,8 +46,12 @@ async def security_middleware(req, call_next):
         "connect-src 'self'; font-src 'self'; frame-ancestors 'none'; "
         "base-uri 'self'; form-action 'self'")
     if req.url.path.startswith("/static/"):
-        # Aggressive but safe: SW is stale-while-revalidate, so updates still land.
-        resp.headers["Cache-Control"] = "public, max-age=86400, stale-while-revalidate=604800"
+        # Versioned assets (?v=v22) are immutable; unversioned ones must
+        # revalidate so they can never pin a browser to a stale release.
+        if req.query_params.get("v"):
+            resp.headers["Cache-Control"] = "public, max-age=31536000, immutable"
+        else:
+            resp.headers["Cache-Control"] = "no-cache"
     elif req.url.path in ("/",) or req.url.path.startswith(("/order/", "/book/", "/display/", "/owner")):
         resp.headers["Cache-Control"] = "no-cache"
     if req.url.path.startswith("/api/"):
@@ -1917,7 +1921,7 @@ def service_worker():
     # control the app pages, breaking instant-open/PWA behaviour).
     return FileResponse(BASE / "static" / "sw.js", media_type="application/javascript",
                         headers={"Service-Worker-Allowed": "/",
-                                 "Cache-Control": "no-cache"})
+                                 "Cache-Control": "no-store"})
 
 @app.get("/order/{code}")
 @app.get("/book/{code}")

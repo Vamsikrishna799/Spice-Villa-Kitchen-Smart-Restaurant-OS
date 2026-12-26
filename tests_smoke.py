@@ -717,5 +717,21 @@ if s == 200: admin = d["token"]
 s, aud = call("GET", "/api/audit", token=admin)
 check("restore audit-logged", any("Backup restored" in a["action"] for a in aud), str(aud)[:200])
 
+
+print("== service worker auto-update / cache-busting ==")
+import urllib.request as _u
+_idx = _u.urlopen(BASE + "/").read().decode()
+check("index references versioned assets", "/static/app.js?v=v22" in _idx and "/static/style.css?v=v22" in _idx)
+check("index reloads once on SW controllerchange", "controllerchange" in _idx and "sv-sw-reloaded" in _idx)
+_sw = _u.urlopen(BASE + "/sw.js?v=v22")
+_swt = _sw.read().decode()
+check("sw is v22 with skipWaiting+claim+forced tab reload",
+      'VERSION = "v22"' in _swt and "skipWaiting" in _swt and "clients.claim" in _swt and "navigate" in _swt)
+check("sw served no-store", "no-store" in (_sw.headers.get("Cache-Control") or ""))
+_ver = _u.urlopen(BASE + "/static/app.js?v=v22")
+check("versioned asset immutable", "immutable" in (_ver.headers.get("Cache-Control") or ""))
+_unver = _u.urlopen(BASE + "/static/app.js")
+check("unversioned asset revalidates", "no-cache" in (_unver.headers.get("Cache-Control") or ""))
+
 print(f"\n{passed} passed, {failed} failed")
 raise SystemExit(1 if failed else 0)

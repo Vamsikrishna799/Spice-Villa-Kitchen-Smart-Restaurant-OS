@@ -8,8 +8,8 @@
 <link rel="manifest" href="/static/manifest.webmanifest">
 <link rel="icon" href="/static/icons/icon-192.png">
 <link rel="apple-touch-icon" href="/static/icons/icon-192.png">
-<link rel="preload" href="/static/app.js" as="script">
-<link rel="stylesheet" href="/static/style.css">
+<link rel="preload" href="/static/app.js?v=v22" as="script">
+<link rel="stylesheet" href="/static/style.css?v=v22">
 <style>
 /* Critical inline CSS: first paint is instant even while the free host wakes */
 body{margin:0;font-family:system-ui,-apple-system,"Segoe UI",sans-serif;background:#f4f1e6;color:#2f352c}
@@ -38,9 +38,28 @@ sec<25?"Still waking up… "+sec+"s — free hosting sleeps when idle, please wa
 </script>
 <div id="toast"></div>
 <div id="modal-root"></div>
-<script src="/static/app.js"></script>
+<script src="/static/app.js?v=v22"></script>
 <script>
-if ("serviceWorker" in navigator) navigator.serviceWorker.register("/sw.js").catch(()=>{});
+if ("serviceWorker" in navigator) {
+  // Auto-update: when a new service worker takes control, reload once so
+  // the user is never stuck on a stale cached version.
+  let refreshing=false;
+  navigator.serviceWorker.addEventListener("controllerchange",()=>{
+    if(refreshing) return;
+    try{
+      if(sessionStorage.getItem("sv-sw-reloaded")==="v22") return;
+      sessionStorage.setItem("sv-sw-reloaded","v22");
+    }catch(e){}
+    refreshing=true; location.reload();
+  });
+  navigator.serviceWorker.register("/sw.js?v=v22",{updateViaCache:"none"}).then(reg=>{
+    reg.update().catch(()=>{});
+    // Check for a new release whenever the tab regains focus.
+    document.addEventListener("visibilitychange",()=>{
+      if(document.visibilityState==="visible") reg.update().catch(()=>{});
+    });
+  }).catch(()=>{});
+}
 let deferredInstall=null;
 window.addEventListener("beforeinstallprompt",e=>{e.preventDefault();deferredInstall=e;
   const b=document.getElementById("install-btn"); if(b) b.style.display="inline-flex";});
