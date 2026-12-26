@@ -60,6 +60,7 @@ function sessionGone() {
   if (_sessionGone) return; _sessionGone = true;
   const dev = deviceMemory();
   S = null; localStorage.removeItem("sv_session");
+  _dataCache.clear(); _visitedScreens.clear(); _prefetchedFor = "";
   setTimeout(() => { _sessionGone = false; }, 3000);
   if (dev && dev.code && dev.staff) {
     toast("Enter your PIN to continue");
@@ -67,16 +68,63 @@ function sessionGone() {
   } else landing(dev ? dev.code : "");
 }
 const _inflightGets = new Map();
+/* ---- screen data cache: stale-while-revalidate ----
+   Home already painted instantly from cache; every other screen waited on
+   the network each visit ("reload" feel). Now a revisited screen paints
+   its last data immediately, refreshes in the background, and re-renders
+   quietly only if something changed. Common screens are prefetched after
+   login so even the first visit is instant. Data stays fresh: cached
+   entries revalidate after 3s, and any write marks everything stale. */
+const _dataCache = new Map();  // key -> {data, at}
+const _CACHE_SKIP = ["/api/dashboard", "/api/notifications", "/api/public/", "/api/display/", "/api/owner/", "/api/qr", "/api/health"];
+function _cacheKey(path, token) {
+  if (!S || !S.token || (token && token !== S.token)) return null;
+  if (_CACHE_SKIP.some(x => path.startsWith(x))) return null;
+  return S.code + "|" + S.staff.name + "|" + path;
+}
+function _cacheStore(key, data) { if (key) _dataCache.set(key, {data, at: Date.now()}); }
+function _cacheMarkStale() { _dataCache.forEach(v => { v.at = 0; }); }
+let _bgRefreshTimer = null;
+function _scheduleScreenRefresh() {
+  // Background data changed: quietly re-render the open screen, unless the
+  // user is typing / in a form screen / a modal is open (never disturb work).
+  if (["neworder", "settings", "payments"].includes(currentScreen)) return;
+  const ae = document.activeElement;
+  if (ae && ["INPUT", "SELECT", "TEXTAREA"].includes(ae.tagName)) return;
+  const mr = document.getElementById("modal-root");
+  if (mr && mr.innerHTML) return;
+  clearTimeout(_bgRefreshTimer);
+  _bgRefreshTimer = setTimeout(() => {
+    const el = document.querySelector("#screen");
+    const fn = SCREEN_FNS[currentScreen];
+    if (el && fn && S && S.token) fn(el).catch(() => {});
+  }, 60);
+}
 function api(path, opts = {}, token) {
   const method = (opts.method || "GET").toUpperCase();
   if (method === "GET") {  // dedupe identical concurrent reads (polling + screen)
     const key = path + "|" + (token || (S && S.token) || "");
+    const ck = _cacheKey(path, token);
+    const hit = ck ? _dataCache.get(ck) : null;
+    if (hit) {
+      if (Date.now() - hit.at > 3000 && !_inflightGets.has(key)) {
+        const before = JSON.stringify(hit.data);
+        const bg = apiInner(path, opts, token).then(d => {
+          _cacheStore(ck, d);
+          if (JSON.stringify(d) !== before) _scheduleScreenRefresh();
+          return d;
+        }).catch(() => hit.data).finally(() => _inflightGets.delete(key));
+        _inflightGets.set(key, bg);
+      }
+      return Promise.resolve(hit.data);  // instant paint, refresh behind
+    }
     if (_inflightGets.has(key)) return _inflightGets.get(key);
-    const p = apiInner(path, opts, token).finally(() => _inflightGets.delete(key));
+    const p = apiInner(path, opts, token).then(d => { _cacheStore(ck, d); return d; })
+      .finally(() => _inflightGets.delete(key));
     _inflightGets.set(key, p);
     return p;
   }
-  return apiInner(path, opts, token);
+  return apiInner(path, opts, token).then(d => { _cacheMarkStale(); return d; });
 }
 async function apiInner(path, opts = {}, token) {
   const headers = {"Content-Type": "application/json"};
@@ -492,7 +540,8 @@ async function doChangePin() {
 }
 async function logout() {
   try { await POST("/api/logout", {}); } catch {}
-  S = null; localStorage.removeItem("sv_session"); clearCartDraft(); navStack = [];
+  S = null; localStorage.removeItem("sv_session");
+  _dataCache.clear(); _visitedScreens.clear(); _prefetchedFor = ""; clearCartDraft(); navStack = [];
   const dev = deviceMemory();
   if (dev && dev.code && dev.staff) pinPad(dev.code, {name: dev.restaurantName || ""}, dev.staff, true);
   else landing();
@@ -584,12 +633,46 @@ function appShell(screen) {
     }
     startClock(); updateOnlineBadge();
   }
-  const el = $("#screen"); loading(el);
-  ({dashboard: scrDashboard, orders: scrOrders, neworder: scrNewOrder, kitchen: scrKitchen,
-    onlineorders: scrOnlineOrders, tables: scrTables, menu: scrMenu, reservations: scrReservations, staff: scrStaff,
-    attendance: scrAttendance, reports: scrReports, payments: scrPayments,
-    settings: scrSettings}[screen] || scrDashboard)(el)
-    .catch(e => { el.innerHTML = errBox(e); });
+  const el = $("#screen");
+  // Revisit: keep current content on screen (no loading spinner / reload
+  // feel) — cached data paints instantly, fresh data swaps in behind.
+  if (!_visitedScreens.has(screen)) loading(el);
+  (SCREEN_FNS[screen] || scrDashboard)(el)
+    .then(() => { _visitedScreens.add(screen); prefetchScreens(); })
+    .catch(e => { if (!_visitedScreens.has(screen)) el.innerHTML = errBox(e); });
+}
+const SCREEN_FNS = {dashboard: scrDashboard, orders: scrOrders, neworder: scrNewOrder,
+  kitchen: scrKitchen, onlineorders: scrOnlineOrders, tables: scrTables, menu: scrMenu,
+  reservations: scrReservations, staff: scrStaff, attendance: scrAttendance,
+  reports: scrReports, payments: scrPayments, settings: scrSettings};
+const _visitedScreens = new Set();
+let _prefetchedFor = "";
+function prefetchScreens() {
+  // Warm the cache for common screens (role-allowed only), staggered so the
+  // free host is never hit with a burst. First visit then paints instantly.
+  if (!S || !S.token) return;
+  const key = S.code + "|" + S.staff.name;
+  if (_prefetchedFor === key) return;
+  _prefetchedFor = key;
+  const role = S.staff.role, has = (...r) => r.includes(role);
+  const day = new Date().toISOString().slice(0, 10);
+  const [pf, pt] = payPresetRange("days60");
+  const paths = [
+    ...(has("Admin","Manager","Cashier","Waiter") ? ["/api/orders",
+      "/api/orders?status=pending_confirmation", "/api/orders?status=preparing",
+      "/api/orders?status=ready"] : []),
+    ...(has("Admin","Manager","Kitchen") ? ["/api/kitchen"] : []),
+    "/api/tables", "/api/menu",
+    ...(has("Admin","Manager","Cashier") ? ["/api/reservations", "/api/waiters"] : []),
+    ...(has("Admin","Manager") ? ["/api/staff"] : []),
+    "/api/attendance",
+    ...(has("Admin","Cashier") ? [`/api/reports?day=${day}`,
+      `/api/payments?${new URLSearchParams({date_from: pf, date_to: pt})}`] : []),
+    ...(has("Admin") ? ["/api/settings", "/api/audit", "/api/customers/flagged"] : []),
+  ];
+  paths.forEach((path, i) => setTimeout(() => {
+    if (S && S.token && _prefetchedFor === key) GET(path).catch(() => {});
+  }, 300 + i * 150));
 }
 async function showNotifications() {
   modal(`<h2> Notifications</h2><div id="notif-list"><div class="skeleton">Loading…</div></div>
@@ -785,7 +868,16 @@ function refreshCartTotal() {
     return a + (m && m.price ? m.price * i.qty : 0);
   }, 0);
   const n = cartItems().reduce((a, i) => a + i.qty, 0);
-  tot.textContent = n ? `${n} item(s) · ${inr(sum)} + GST` : "Cart is empty";
+  const gstPct = (S && S.restaurant && S.restaurant.gst_percent) ?? 5;
+  const grand = sum * (1 + gstPct / 100);
+  // Big, clear count + total in the always-visible bottom cart bar.
+  tot.innerHTML = n
+    ? `<span class="cart-count">${n} item${n === 1 ? "" : "s"}</span>` +
+      `<span class="cart-amount">${inr(grand)}</span>` +
+      `<span class="cart-sub">${inr(sum)} + ${gstPct}% GST</span>`
+    : `<span class="cart-count">Cart is empty</span><span class="cart-sub">Add items from the menu</span>`;
+  const bar = tot.closest(".cart-bar");
+  if (bar) bar.classList.toggle("has-items", n > 0);
 }
 function cartItems() {
   return Object.entries(cart).filter(([, q]) => q > 0)
@@ -813,15 +905,7 @@ function cartQty(id, delta) {
   if (!cart[id]) delete cart[id];
   saveCartDraft();
   const el = document.getElementById("qty-" + id); if (el) el.textContent = cart[id];
-  const tot = document.getElementById("cart-total");
-  if (tot) {
-    const sum = cartItems().reduce((a, i) => {
-      const m = menuCache.find(x => x.id === i.menu_item_id);
-      return a + (m && m.price ? m.price * i.qty : 0);
-    }, 0);
-    const n = cartItems().reduce((a, i) => a + i.qty, 0);
-    tot.textContent = n ? `${n} item(s) · ${inr(sum)} + GST` : "Cart is empty";
-  }
+  refreshCartTotal();
 }
 async function scrNewOrder(el) {
   cartDraftKey = "sv_cart_draft";
@@ -911,7 +995,8 @@ async function submitOrder() {
 /* ---- order detail / billing ---- */
 async function orderDetail(oid) {
   navPush({kind: "order", id: oid});
-  const el = $("#screen"); if (!el) return appShell("orders"); loading(el);
+  const el = $("#screen"); if (!el) return appShell("orders");
+  if (!_dataCache.has(_cacheKey(`/api/orders/${oid}`) || "")) loading(el);
   try {
     const o = await GET(`/api/orders/${oid}`);
     const role = S.staff.role, canBill = ["Admin", "Cashier"].includes(role);
