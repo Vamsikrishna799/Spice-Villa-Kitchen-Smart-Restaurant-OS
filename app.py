@@ -355,7 +355,7 @@ def seed():
 # payment rows, so payment history + CSV stay complete forever. Staff,
 # menu, tables, settings and audit are never touched. Admin can turn
 # this off in Settings (auto_cleanup, ON by default).
-CLEANUP_DAYS = 30
+CLEANUP_DAYS = 17
 _cleanup_lock = threading.Lock()
 _cleanup_last_check = ""
 

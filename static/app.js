@@ -1680,6 +1680,15 @@ async function scrSettings(el) {
       </div>
       <p class="small muted">Outside this time customer pages show closed with these timings.
       Same open & close time = open 24 hours. You can update this anytime.</p>
+      <div class="spread"><div><b>Monthly auto-cleanup</b>
+        <div class="small muted">ON = every month, finished orders, bookings and
+        notifications older than 17 days are deleted automatically to keep the app
+        light. <b>Payments and payment history are never deleted</b> — they stay
+        permanently. Staff, menu, tables and settings are never touched.</div></div>
+        <label class="switch"><input type="checkbox" id="set-auto-cleanup" ${s.auto_cleanup === 0 ? "" : "checked"}>
+        <span class="track"></span></label></div>
+      <button class="btn secondary" onclick="runCleanupNow()">🧹 Run cleanup now</button>
+      <span id="cleanup-result" class="small muted"></span><br>
       <button class="btn" style="margin-top:1rem" onclick="saveSettings()">Save settings</button>
     </div>
     ${orderLinkCard()}
@@ -1850,6 +1859,16 @@ async function unblockCustomer(phone) {
   try { await POST("/api/customers/unblock", {phone}); toast("Unblocked ✓"); appShell("settings"); }
   catch (e) { toast(e.message); }
 }
+async function runCleanupNow() {
+  if (!confirm("Delete finished orders/bookings/notifications older than 17 days? Payments are never deleted.")) return;
+  try {
+    const r = await POST("/api/settings/cleanup/run", {});
+    const d = r.deleted || {};
+    $("#cleanup-result").textContent =
+      ` Deleted ${d.orders || 0} orders, ${d.bookings || 0} bookings, ${d.notifications || 0} notifications. Payments kept ✓`;
+    toast("Cleanup done ✓");
+  } catch (e) { $("#set-err").innerHTML = errBox(e); }
+}
 async function saveSettings() {
   const phone = validPhone($("#set-phone").value, false);
   if (phone === null) return;
@@ -1857,7 +1876,8 @@ async function saveSettings() {
     await PUT("/api/settings", {name: $("#set-name").value, location: $("#set-location").value,
       phone, upi_id: $("#set-upi").value.trim(),
       gst_percent: Number($("#set-gst").value), online_on: $("#set-online").checked ? 1 : 0,
-      access_open: $("#set-access-open").value, access_close: $("#set-access-close").value});
+      access_open: $("#set-access-open").value, access_close: $("#set-access-close").value,
+      auto_cleanup: $("#set-auto-cleanup").checked ? 1 : 0});
     S.restaurant.name = $("#set-name").value; S.restaurant.location = $("#set-location").value;
     localStorage.setItem("sv_session", JSON.stringify(S));
     toast("Settings saved ✓"); appShell("settings");
