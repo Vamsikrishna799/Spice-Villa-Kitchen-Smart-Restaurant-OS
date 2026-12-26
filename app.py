@@ -270,16 +270,20 @@ CREATE INDEX IF NOT EXISTS idx_staff_r ON staff(restaurant_id,active);
 """
 
 MENU = [
- ("Hyderabadi Chicken Biryani","Biryani",460,0),("Mutton Biryani","Biryani",560,0),
- ("Veg Biryani","Biryani",280,1),("Egg Biryani","Biryani",320,0),("Family Chicken Biryani","Biryani",899,0),
- ("Paneer Tikka","Starters",320,1),("Chicken 65","Starters",340,0),("Apollo Fish","Starters",420,0),
- ("Crispy Corn","Starters",240,1),("Gobi Manchuria","Starters",220,1),
- ("Butter Chicken","Main Course",420,0),("Paneer Butter Masala","Main Course",340,1),
- ("Dal Tadka","Main Course",260,1),("Chicken Curry","Main Course",380,0),("Mutton Rogan Josh","Main Course",520,0),
- ("Butter Naan","Breads",60,1),("Garlic Naan","Breads",80,1),("Rumali Roti","Breads",50,1),
- ("Jeera Rice","Rice",220,1),("Curd Rice","Rice",180,1),
- ("Gulab Jamun (4 pc)","Desserts",140,1),("Double Ka Meetha","Desserts",160,1),
- ("Sweet Lassi","Beverages",120,1),
+ ("Hyderabadi Chicken Biryani","Biryani",299,0),("Mutton Biryani","Biryani",379,0),
+ ("Veg Biryani","Biryani",199,1),("Egg Biryani","Biryani",229,0),("Family Chicken Biryani","Biryani",649,0),
+ ("Paneer Tikka","Starters",229,1),("Chicken 65","Starters",249,0),("Apollo Fish","Starters",299,0),
+ ("Crispy Corn","Starters",179,1),("Gobi Manchuria","Starters",169,1),
+ ("Veg Manchuria","Starters",169,1),("Chicken Manchuria","Starters",239,0),
+ ("Butter Chicken","Main Course",299,0),("Paneer Butter Masala","Main Course",249,1),
+ ("Dal Tadka","Main Course",189,1),("Chicken Curry","Main Course",269,0),("Mutton Rogan Josh","Main Course",369,0),
+ ("Mixed Veg Curry","Main Course",199,1),("Kadai Veg","Main Course",219,1),
+ ("Butter Naan","Breads",49,1),("Garlic Naan","Breads",59,1),("Rumali Roti","Breads",39,1),
+ ("Jeera Rice","Rice",159,1),("Curd Rice","Rice",129,1),
+ ("Gulab Jamun (4 pc)","Desserts",99,1),("Double Ka Meetha","Desserts",119,1),
+ ("Sweet Lassi","Beverages",89,1),
+ ("Chocolate Milkshake","Milkshakes",149,1),("Strawberry Milkshake","Milkshakes",149,1),
+ ("Vanilla Milkshake","Milkshakes",129,1),
 ]
 STAFF = [("Vamsi","Admin","Flexible","1111"),("Krishna","Manager","Flexible","2222"),
  ("Rohit Yalla","Cashier","Morning","3333"),("Gowtham","Cashier","Flexible","3334"),
@@ -346,6 +350,19 @@ def seed():
                       (rid, f"T{i}", 2 if i <= 4 else 4 if i <= 10 else 6))
     c.commit(); c.close()
 
+
+
+    # one-time default menu update (reasonable prices, milkshakes, no water bottle)
+    if not one(c.execute("SELECT value FROM app_meta WHERE key='menu_v2'")):
+        for r in rows(c.execute("SELECT id FROM restaurants")):
+            for name,cat,price,veg in MENU:
+                ex = one(c.execute("SELECT id FROM menu_items WHERE restaurant_id=? AND name=?", (r["id"],name)))
+                if ex:
+                    c.execute("UPDATE menu_items SET category=?,price=?,veg=? WHERE id=?", (cat,price,veg,ex["id"]))
+                else:
+                    c.execute("INSERT INTO menu_items(restaurant_id,name,category,price,veg) VALUES(?,?,?,?,?)", (r["id"],name,cat,price,veg))
+            c.execute("DELETE FROM menu_items WHERE restaurant_id=? AND lower(name) LIKE '%water bottle%'", (r["id"],))
+        c.execute("INSERT INTO app_meta(key,value) VALUES('menu_v2','1') ON CONFLICT(key) DO UPDATE SET value='1'")
 
 # ---------- monthly auto-cleanup ----------
 # Keeps the database small: once a day (and on startup) delete finished
