@@ -315,15 +315,23 @@ function icon(name, cls) {
 function initials(name) { return name.split(" ").map(w => w[0]).slice(0, 2).join("").toUpperCase(); }
 
 
-/* ---- live clock + greeting (Asia/Kolkata) ---- */
+/* ---- live clock + greeting (Asia/Kolkata) ----
+   No-glitch rules: formatters created once, hour zero-padded, the tick
+   mutates only the existing text node (never re-renders the shell or
+   replaces nodes), identical text is never rewritten, and ticks are
+   aligned to the wall-clock second so no second is shown twice/skipped.
+   CSS gives .live-clock tabular numbers + nowrap so digit changes can
+   never change the width and shove neighbouring buttons around. */
 let clockTimer = null;
-function istParts() {
-  const f = new Intl.DateTimeFormat("en-IN", {timeZone: "Asia/Kolkata",
-    weekday: "long", day: "numeric", month: "long", year: "numeric",
-    hour: "numeric", minute: "2-digit", second: "2-digit", hour12: true});
-  const parts = {}; f.formatToParts(new Date()).forEach(x => parts[x.type] = x.value);
-  const h24 = Number(new Intl.DateTimeFormat("en-GB", {timeZone: "Asia/Kolkata",
-    hour: "2-digit", hour12: false}).format(new Date())) % 24;
+const _istFmt = new Intl.DateTimeFormat("en-IN", {timeZone: "Asia/Kolkata",
+  weekday: "long", day: "2-digit", month: "long", year: "numeric",
+  hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: true});
+const _istHourFmt = new Intl.DateTimeFormat("en-GB", {timeZone: "Asia/Kolkata",
+  hour: "2-digit", hour12: false});
+function istParts(now) {
+  const d = now || new Date();
+  const parts = {}; _istFmt.formatToParts(d).forEach(x => parts[x.type] = x.value);
+  const h24 = Number(_istHourFmt.format(d)) % 24;
   return {...parts, h24};
 }
 function greeting() {
@@ -350,15 +358,29 @@ function fmtISTDate(iso) {
   return new Intl.DateTimeFormat("en-IN", {timeZone: "Asia/Kolkata",
     day: "numeric", month: "short", year: "numeric"}).format(d);
 }
+function _setTextNode(el, txt) {
+  // Mutate the single existing text node in place; skip identical text.
+  const n = el.firstChild;
+  if (n && n.nodeType === 3 && el.childNodes.length === 1) {
+    if (n.nodeValue !== txt) n.nodeValue = txt;
+  } else if (el.textContent !== txt) el.textContent = txt;
+}
 function tickClock() {
-  document.querySelectorAll(".live-clock").forEach(el => el.textContent = clockText());
+  const txt = clockText();
+  document.querySelectorAll(".live-clock").forEach(el => _setTextNode(el, txt));
   const g = document.getElementById("dash-greeting");
-  if (g && S) g.textContent = `${greeting()}, ${S.staff.name}`;
+  if (g && S) _setTextNode(g, `${greeting()}, ${S.staff.name}`);
 }
 function startClock() {
-  clearInterval(clockTimer);
+  clearTimeout(clockTimer);
   tickClock();
-  clockTimer = setInterval(tickClock, 1000);
+  const step = () => {
+    tickClock();
+    // Align to the next wall-clock second (+20ms) instead of a drifting
+    // 1000ms interval, which visibly repeats/skips a second (glitch).
+    clockTimer = setTimeout(step, 1020 - (Date.now() % 1000));
+  };
+  clockTimer = setTimeout(step, 1020 - (Date.now() % 1000));
 }
 
 /* ================= routing ================= */
@@ -615,7 +637,7 @@ function appShell(screen) {
         <div class="who"><div class="avatar">${initials(S.staff.name)}</div>
         <div><b>${esc(S.staff.name)}</b><div class="muted small">${esc(role)} · ${esc(S.restaurant.name)}</div></div></div>
         </div><div class="row">
-          <div class="small muted live-clock" style="text-align:right"></div>
+          <div class="small muted live-clock" style="text-align:right">${clockText()}</div>
           <button class="icon-btn" title="Notifications" onclick="showNotifications()">${icon("bell")}</button>
           <button class="btn ghost small" onclick="logout()">${icon("lock")} Lock</button>
         </div></div>
@@ -732,7 +754,7 @@ function renderDashboard(el, d) {
       "orderFilter='';appShell('orders')", "View my orders"]);
   el.innerHTML = `<div class="hero"><p class="tagline" style="margin:0 0 .3rem">${esc(S.restaurant.name)}</p>
     <h1 id="dash-greeting">${greeting()}, ${esc(d.name)}</h1>
-    <div class="sub">${esc(S.staff.role)} · <span class="live-clock"></span></div></div>
+    <div class="sub">${esc(S.staff.role)} · <span class="live-clock">${clockText()}</span></div></div>
     <div class="card spread"><div><b>Online orders ${d.online_on ? "🟢 ON" : "🔴 OFF"}</b>
       <div class="small muted">${d.online_on ? "Customers can order online (pickup only) — orders come to Online Orders" : "Online ordering is closed — turn ON to accept orders"}${S.restaurant.access_hours_label ? " · Customer access: " + esc(S.restaurant.access_hours_label) : ""}</div></div>
       ${S.staff.role === "Admin"

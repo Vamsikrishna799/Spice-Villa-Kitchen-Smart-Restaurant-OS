@@ -973,3 +973,7 @@ th{color:var(--muted)}th,td{border-bottom-color:var(--line2)}
 @media(max-width:860px){.cart-bar{bottom:86px;padding:.6rem .8rem}}
 .public-page .cart-bar{width:auto}
 @media(max-width:860px){.public-page .cart-bar{bottom:14px}}
+
+/* live clock: tabular fixed-width digits, never wraps or shifts layout */
+.live-clock{font-variant-numeric:tabular-nums;font-feature-settings:"tnum" 1;
+  white-space:nowrap;letter-spacing:0}
