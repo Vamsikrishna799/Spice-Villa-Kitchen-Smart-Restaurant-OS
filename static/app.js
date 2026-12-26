@@ -10,6 +10,15 @@ function toast(msg) {
   const t = $("#toast"); t.textContent = msg; t.classList.add("show");
   clearTimeout(t._h); t._h = setTimeout(() => t.classList.remove("show"), 2800);
 }
+/* Server-warm flag: once any API response arrives in this tab session the
+   server is awake, so "Waking up" must never show again on navigation or
+   refresh within the session. sessionStorage survives refresh, not tab close. */
+let _serverWarm = false;
+try { _serverWarm = sessionStorage.getItem("sv_server_warm") === "1"; } catch {}
+function markServerWarm() {
+  if (_serverWarm) return; _serverWarm = true;
+  try { sessionStorage.setItem("sv_server_warm", "1"); } catch {}
+}
 let _reconnectShown = false;
 function reconnectBanner(show) {
   let el = document.getElementById("reconnect-bar");
@@ -74,6 +83,7 @@ async function api(path, opts = {}, token) {
       continue;
     }
     reconnectBanner(false);
+    markServerWarm();  // server answered: awake for the rest of this session
     // Sliding refresh: server may hand back a fresh token.
     const fresh = r.headers.get("X-New-Token");
     if (fresh) {
@@ -147,7 +157,20 @@ function goBack() {
 function backBtn(label = "Back") {
   return `<button class="btn ghost small back-btn" onclick="goBack()">← ${label}</button>`;
 }
-function loading(el) { el.innerHTML = `<div class="skeleton">Waking up…<div class="wake-bar"><span></span></div><div class="small">First open can take a few seconds — please wait</div></div>`; }
+let _loadSeq = 0;
+function loading(el) {
+  // Never flash "Waking up" on in-session navigation/refresh, and not at
+  // all when the API answers fast (<1.5s). Only a true cold start that is
+  // still waiting after 1.5s earns the waking message.
+  const id = "sv-load-" + (++_loadSeq);
+  el.innerHTML = `<div class="skeleton" id="${id}">Loading…</div>`;
+  if (_serverWarm) return;
+  setTimeout(() => {
+    const box = document.getElementById(id);
+    if (!box || _serverWarm) return;  // already loaded / server awake
+    box.innerHTML = `Waking up…<div class="wake-bar"><span></span></div><div class="small">First open can take a few seconds — please wait</div>`;
+  }, 1500);
+}
 function modal(html) {
   $("#modal-root").innerHTML = `<div class="modal-back" onclick="if(event.target===this)closeModal()">
     <div class="modal"><button class="modal-x" title="Close" onclick="closeModal()">✕</button>${html}</div></div>`;
@@ -1102,9 +1125,9 @@ async function scrTables(el) {
       <div class="small muted">${t.seats} seats</div>
       ${statusBadge(t.status)}
       ${t.order ? `<div class="small" style="margin-top:.4rem">${esc(t.order.code)} · ${esc(t.order.status)}</div>` : ""}
-      ${canEdit ? `<div class="row" style="margin-top:.6rem;justify-content:center">
-        <button class="btn ghost small" onclick="event.stopPropagation();tableModalById(${t.id})">✏️ Edit</button>
-        <button class="btn ghost small" onclick="event.stopPropagation();removeTable(${t.id})">Remove</button>
+      ${canEdit ? `<div class="table-actions">
+        <button class="table-action" onclick="event.stopPropagation();tableModalById(${t.id})">Edit</button>
+        <button class="table-action danger" onclick="event.stopPropagation();removeTable(${t.id})">Remove</button>
       </div>` : ""}
     </div>`).join("")}</div>
     ${canEdit && removed.length ? `<div class="card"><h2>Removed tables</h2>
@@ -1159,7 +1182,7 @@ async function scrMenu(el) {
           ${m.available ? "" : ' · <span class="badge bad">Unavailable</span>'}</div></div>
         ${canEdit ? `<div class="row">
           <button class="btn ghost small" onclick="toggleMenuAvail(${m.id},${m.available ? 0 : 1})">${m.available ? "Make unavailable" : "Make available"}</button>
-          <button class="btn ghost small" onclick="menuItemModalById(${m.id})">✏️ Edit</button>
+          <button class="btn ghost small" onclick="menuItemModalById(${m.id})">Edit</button>
           <button class="btn ghost small" onclick="deleteMenuItem(${m.id})">Delete</button>
         </div>` : ""}
       </div>`).join("")}</div>`).join("")}`;

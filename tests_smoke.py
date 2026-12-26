@@ -721,17 +721,24 @@ check("restore audit-logged", any("Backup restored" in a["action"] for a in aud)
 print("== service worker auto-update / cache-busting ==")
 import urllib.request as _u
 _idx = _u.urlopen(BASE + "/").read().decode()
-check("index references versioned assets", "/static/app.js?v=v22" in _idx and "/static/style.css?v=v22" in _idx)
+check("index references versioned assets", "/static/app.js?v=v23" in _idx and "/static/style.css?v=v23" in _idx)
 check("index reloads once on SW controllerchange", "controllerchange" in _idx and "sv-sw-reloaded" in _idx)
-_sw = _u.urlopen(BASE + "/sw.js?v=v22")
+_sw = _u.urlopen(BASE + "/sw.js?v=v23")
 _swt = _sw.read().decode()
-check("sw is v22 with skipWaiting+claim+forced tab reload",
-      'VERSION = "v22"' in _swt and "skipWaiting" in _swt and "clients.claim" in _swt and "navigate" in _swt)
+check("sw is v23 with skipWaiting+claim+forced tab reload",
+      'VERSION = "v23"' in _swt and "skipWaiting" in _swt and "clients.claim" in _swt and "navigate" in _swt)
 check("sw served no-store", "no-store" in (_sw.headers.get("Cache-Control") or ""))
-_ver = _u.urlopen(BASE + "/static/app.js?v=v22")
+_ver = _u.urlopen(BASE + "/static/app.js?v=v23")
 check("versioned asset immutable", "immutable" in (_ver.headers.get("Cache-Control") or ""))
 _unver = _u.urlopen(BASE + "/static/app.js")
 check("unversioned asset revalidates", "no-cache" in (_unver.headers.get("Cache-Control") or ""))
+
+_appjs = _u.urlopen(BASE + "/static/app.js?v=v23").read().decode()
+check("no pencil edit marks", "\u270f" not in _appjs and "table-actions" in _appjs)
+check("waking gated by session warm flag + 1.5s delay",
+      "sv_server_warm" in _appjs and "markServerWarm" in _appjs and "1500" in _appjs)
+check("index waking delayed + session gated",
+      "sv_server_warm" in _idx and "1500" in _idx and 'id="wake-msg" style="font-size:.92rem;color:#6b6b58">Loading' in _idx)
 
 print(f"\n{passed} passed, {failed} failed")
 raise SystemExit(1 if failed else 0)

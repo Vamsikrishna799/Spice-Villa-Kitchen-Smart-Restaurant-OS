@@ -943,3 +943,13 @@ th{color:var(--muted)}th,td{border-bottom-color:var(--line2)}
 .wake-bar span{display:block;height:100%;width:40%;border-radius:99px;background:var(--sage,#7d9b76);animation:wake 1.4s ease-in-out infinite}
 @keyframes wake{0%{transform:translateX(-110%)}100%{transform:translateX(280%)}}
 @media (prefers-reduced-motion:reduce){.wake-bar span{animation:none;width:100%}}
+
+/* table card actions: quiet text buttons under a hairline, no pencil marks */
+.table-actions{display:flex;justify-content:center;gap:.25rem;margin-top:.9rem;padding-top:.65rem;border-top:1px solid var(--line2)}
+.table-action{appearance:none;border:0;background:transparent;cursor:pointer;
+  font:inherit;font-size:.8rem;font-weight:650;letter-spacing:.04em;color:#4a6b4a;
+  padding:.35rem .85rem;border-radius:99px}
+.table-action:hover{background:rgba(125,155,118,.14)}
+.table-action:focus-visible{outline:2px solid #7d9b76;outline-offset:2px}
+.table-action.danger{color:#9a6a5a}
+.table-action.danger:hover{background:rgba(196,112,79,.14);color:#8a4a26}

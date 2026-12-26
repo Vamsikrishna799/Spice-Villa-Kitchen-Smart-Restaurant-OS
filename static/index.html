@@ -8,8 +8,8 @@
 <link rel="manifest" href="/static/manifest.webmanifest">
 <link rel="icon" href="/static/icons/icon-192.png">
 <link rel="apple-touch-icon" href="/static/icons/icon-192.png">
-<link rel="preload" href="/static/app.js?v=v22" as="script">
-<link rel="stylesheet" href="/static/style.css?v=v22">
+<link rel="preload" href="/static/app.js?v=v23" as="script">
+<link rel="stylesheet" href="/static/style.css?v=v23">
 <style>
 /* Critical inline CSS: first paint is instant even while the free host wakes */
 body{margin:0;font-family:system-ui,-apple-system,"Segoe UI",sans-serif;background:#f4f1e6;color:#2f352c}
@@ -25,20 +25,27 @@ body{margin:0;font-family:system-ui,-apple-system,"Segoe UI",sans-serif;backgrou
 </head>
 <body>
 <div id="app"><div class="loading-screen"><div class="logo-badge">SV</div><div><div style="font-family:Georgia,serif;font-size:1.4rem">Spice Villa's Kitchen</div><hr class="brand-rule"><div class="tagline">Smart Restaurant OS</div>
-<div class="wake-bar" role="progressbar" aria-label="Loading"><span></span></div>
-<div id="wake-msg" style="font-size:.92rem;color:#6b6b58">Waking up… first open can take a few seconds</div></div></div></div>
+<div class="wake-bar" id="wake-bar" role="progressbar" aria-label="Loading" style="visibility:hidden"><span></span></div>
+<div id="wake-msg" style="font-size:.92rem;color:#6b6b58">Loading…</div></div></div></div>
 <script>
-/* Honest progress while a sleeping free host cold-starts (can be ~30s). */
-(function(){var t=Date.now(),el=document.getElementById("wake-msg");
-var iv=setInterval(function(){if(!document.body.contains(el)){clearInterval(iv);return;}
+/* "Waking up" only on a true cold start: never within a session that has
+   already reached the server (refresh/navigation), and never if loading
+   finishes fast — it appears only after 1.5s of waiting. */
+(function(){var warm=false;try{warm=sessionStorage.getItem("sv_server_warm")==="1";}catch(e){}
+if(warm)return;
+var t=Date.now(),el=document.getElementById("wake-msg"),bar=document.getElementById("wake-bar");
+setTimeout(function(){if(!document.body.contains(el))return;
+if(bar)bar.style.visibility="visible";
+var tick=function(){if(!document.body.contains(el)){clearInterval(iv);return;}
 var sec=Math.round((Date.now()-t)/1000);
 el.textContent=sec<8?"Waking up… first open can take a few seconds":
 sec<25?"Still waking up… "+sec+"s — free hosting sleeps when idle, please wait":
-"Almost there… "+sec+"s — thanks for your patience";},1000);})();
+"Almost there… "+sec+"s — thanks for your patience";};
+tick();var iv=setInterval(tick,1000);},1500);})();
 </script>
 <div id="toast"></div>
 <div id="modal-root"></div>
-<script src="/static/app.js?v=v22"></script>
+<script src="/static/app.js?v=v23"></script>
 <script>
 if ("serviceWorker" in navigator) {
   // Auto-update: when a new service worker takes control, reload once so
@@ -47,12 +54,12 @@ if ("serviceWorker" in navigator) {
   navigator.serviceWorker.addEventListener("controllerchange",()=>{
     if(refreshing) return;
     try{
-      if(sessionStorage.getItem("sv-sw-reloaded")==="v22") return;
-      sessionStorage.setItem("sv-sw-reloaded","v22");
+      if(sessionStorage.getItem("sv-sw-reloaded")==="v23") return;
+      sessionStorage.setItem("sv-sw-reloaded","v23");
     }catch(e){}
     refreshing=true; location.reload();
   });
-  navigator.serviceWorker.register("/sw.js?v=v22",{updateViaCache:"none"}).then(reg=>{
+  navigator.serviceWorker.register("/sw.js?v=v23",{updateViaCache:"none"}).then(reg=>{
     reg.update().catch(()=>{});
     // Check for a new release whenever the tab regains focus.
     document.addEventListener("visibilitychange",()=>{
