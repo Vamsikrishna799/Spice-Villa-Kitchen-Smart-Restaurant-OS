@@ -27,19 +27,9 @@ python3 -m venv .venv
 .venv/bin/python app.py        # PORT env var to change port
 ```
 
-## First-time logins (CHANGE THESE IMMEDIATELY)
+## First-time logins
 
-| Who | Where | Login |
-|---|---|---|
-| Owner (all restaurants) | `/owner` | username `owner`, password `owner123` |
-| Restaurant open | `/` | code `SPICE`, passcode `spice123` |
-| Vamsi (Admin) | staff PIN | `1111` |
-| Krishna (Manager) | staff PIN | `2222` |
-| Rohit Yalla (Cashier) | staff PIN | `3333` |
-| Gowtham (Cashier) | staff PIN | `3334` |
-| Vikram Singh (Waiter) | staff PIN | `4444` |
-| Sneha Kulkarni (Waiter) | staff PIN | `4445` |
-| Chef Siva (Kitchen) | staff PIN | `5555` |
+Temporary first-login details are given privately by the owner. Change them immediately.
 
 The app asks each person to set their own PIN/password on first login.
 Owner can change the restaurant passcode in the Owner panel; Admin can reset
@@ -179,6 +169,13 @@ read-only — summary plus payments/orders/bookings by date — without touching
 current data. **Merge old backup** adds only missing old records into current
 data (duplicates skipped by order/booking code and payment identity, nothing
 deleted), so yesterday and today stay together in one payment history.
+**Monthly auto-cleanup** (Admin → Settings, ON by default): once a day the
+app deletes finished orders, bookings and notifications older than 30 days
+so the database stays light. Payments and payment history are **never**
+deleted — bill details are snapshotted onto each payment before its old
+order is removed, so history/CSV stay complete permanently. Staff, menu,
+tables and settings are never touched. Turn the toggle OFF in Settings to
+keep everything.
 **Restore** in the same Settings card replaces that
 restaurant's data with the backup (with confirmation); existing staff keep
 their current PIN, new staff from a backup get temporary PIN `1234` and must
